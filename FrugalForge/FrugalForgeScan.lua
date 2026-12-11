@@ -1,6 +1,17 @@
 local ADDON_NAME = ...
 local OPTIONS_FRAME_NAME = "FrugalScanOptionsFrame"
 
+local BUILD_NUM = select(4, GetBuildInfo())
+local IS_FOREVER = (type(BUILD_NUM) == "number" and BUILD_NUM >= 16000 and BUILD_NUM < 20000)
+local GetItemInfoCompat = (C_Item and C_Item.GetItemInfo) or GetItemInfo
+
+local function IsAuctionatorReady()
+  return type(Auctionator) == "table"
+    and type(Auctionator.API) == "table"
+    and type(Auctionator.API.v1) == "table"
+    and type(Auctionator.API.v1.GetAuctionPriceByItemID) == "function"
+end
+
 local function EnsureDb()
   if type(FrugalScanDB) ~= "table" then
     FrugalScanDB = {}
@@ -15,7 +26,8 @@ local function EnsureDb()
 
   local s = FrugalScanDB.settings
   if type(s.maxSkillDelta) ~= "number" then s.maxSkillDelta = 100 end
-  if type(s.expansionCapSkill) ~= "number" then s.expansionCapSkill = 375 end
+  if type(s.expansionCapSkill) ~= "number" then s.expansionCapSkill = IS_FOREVER and 300 or 375 end
+  if IS_FOREVER and s.expansionCapSkill > 300 then s.expansionCapSkill = 300 end
   if type(s.maxPagesPerItem) ~= "number" then s.maxPagesPerItem = 10 end
   if type(s.minQueryIntervalSeconds) ~= "number" then s.minQueryIntervalSeconds = 1.5 end
   if s.minQueryIntervalSeconds > 1.5 then s.minQueryIntervalSeconds = 1.5 end
@@ -890,6 +902,123 @@ end
 local exportFrame
 local ShowExportFrame
 
+local function BuildOwnedCountsByCharacterFromSyndicator(wantedSet)
+  if type(Syndicator) ~= "table" or type(Syndicator.API) ~= "table"
+    or type(Syndicator.API.GetAllCharacters) ~= "function"
+    or type(Syndicator.API.GetCharacter) ~= "function" then
+    return nil, nil, "Syndicator not available"
+  end
+
+  local myRealm = (type(GetNormalizedRealmName) == "function" and GetNormalizedRealmName()) or GetRealmName() or ""
+  myRealm = myRealm:gsub("%s+", ""):lower()
+  local myFaction = UnitFactionGroup("player")
+
+  local totals = {}
+  local byCharacter = {}
+  local charsScanned = 0
+
+  local function AddSlots(slotList, charCounts)
+    if type(slotList) ~= "table" then return end
+    for _, slot in pairs(slotList) do
+      if type(slot) == "table" then
+        if slot.itemID and wantedSet[slot.itemID] then
+          local q = tonumber(slot.itemCount) or 1
+          if q > 0 then
+            charCounts[slot.itemID] = (charCounts[slot.itemID] or 0) + q
+          end
+        else
+          AddSlots(slot, charCounts)
+        end
+      end
+    end
+  end
+
+  local okList, allChars = pcall(Syndicator.API.GetAllCharacters)
+  if not okList or type(allChars) ~= "table" then
+    return nil, nil, "Syndicator.API.GetAllCharacters failed"
+  end
+
+  for _, fullName in ipairs(allChars) do
+    local okChar, data = pcall(Syndicator.API.GetCharacter, fullName)
+    if okChar and type(data) == "table" then
+      local details = data.details or {}
+      local cRealm = (details.realmNormalized or details.realm or ""):gsub("%s+", ""):lower()
+      local cFaction = details.faction
+      local realmMatch = (myRealm == "" or cRealm == "" or cRealm == myRealm)
+      local factionMatch = (not myFaction or not cFaction or cFaction == myFaction)
+      if realmMatch and factionMatch then
+        charsScanned = charsScanned + 1
+        local charCounts = {}
+        AddSlots(data.bags, charCounts)
+        AddSlots(data.bank, charCounts)
+        AddSlots(data.mail, charCounts)
+        if next(charCounts) ~= nil then
+          local displayName = details.character or ExtractCharacterName(fullName) or tostring(fullName)
+          byCharacter[displayName] = charCounts
+          for itemId, qty in pairs(charCounts) do
+            totals[itemId] = (totals[itemId] or 0) + qty
+          end
+        end
+      end
+    end
+  end
+
+  if charsScanned == 0 then
+    return nil, nil, "No matching realm/faction characters in Syndicator"
+  end
+  DebugPrint("Owned export: using Syndicator characters=" .. tostring(charsScanned))
+  return totals, byCharacter, nil
+end
+
+local function BuildOwnedCountsByCharacterFromLiveBags(wantedSet)
+  local getNumSlots = (C_Container and C_Container.GetContainerNumSlots) or GetContainerNumSlots
+  local getItemInfo = (C_Container and C_Container.GetContainerItemInfo) or GetContainerItemInfo
+  if type(getNumSlots) ~= "function" or type(getItemInfo) ~= "function" then
+    return nil, nil, "Container API unavailable"
+  end
+
+  local bagIDs = {}
+  local maxBag = NUM_BAG_SLOTS or 4
+  for b = 0, maxBag do table.insert(bagIDs, b) end
+  if Enum and Enum.BagIndex and Enum.BagIndex.ReagentBag then
+    table.insert(bagIDs, Enum.BagIndex.ReagentBag)
+  end
+  if Enum and Enum.BagIndex and Enum.BagIndex.CharacterBankTab_1 then
+    for i = 1, 9 do
+      local tab = Enum.BagIndex["CharacterBankTab_" .. i]
+      if tab ~= nil then table.insert(bagIDs, tab) end
+    end
+  end
+
+  local counts = {}
+  for _, bag in ipairs(bagIDs) do
+    local n = getNumSlots(bag) or 0
+    for slot = 1, n do
+      local info = getItemInfo(bag, slot)
+      local itemId, qty
+      if type(info) == "table" then
+        itemId = info.itemID
+        qty = info.stackCount or 1
+      elseif info ~= nil then
+        local _, itemCount, _, _, _, _, _, _, _, id = getItemInfo(bag, slot)
+        itemId = id
+        qty = itemCount or 1
+      end
+      if itemId and wantedSet[itemId] and qty and qty > 0 then
+        counts[itemId] = (counts[itemId] or 0) + qty
+      end
+    end
+  end
+
+  local name = UnitName("player") or "Player"
+  local byCharacter = {}
+  if next(counts) ~= nil then
+    byCharacter[name] = counts
+  end
+  DebugPrint("Owned export: using live C_Container scan for " .. tostring(name))
+  return counts, byCharacter, nil
+end
+
 local function ExportOwned()
   EnsureDb()
 
@@ -899,7 +1028,25 @@ local function ExportOwned()
     return
   end
 
-  local counts, byCharacter, err = BuildOwnedCountsByCharacterFromBagBrother(wantedSet)
+  local counts, byCharacter, err
+  local sourceLabel = "BagBrother"
+  -- 1. Try Syndicator (Baganator) first on Forever / when loaded
+  counts, byCharacter, err = BuildOwnedCountsByCharacterFromSyndicator(wantedSet)
+  if counts then
+    sourceLabel = "Syndicator"
+  else
+    -- 2. Try BagBrother / Bagnon (Classic Anniversary)
+    counts, byCharacter, err = BuildOwnedCountsByCharacterFromBagBrother(wantedSet)
+    if counts then
+      sourceLabel = "BagBrother"
+    else
+      -- 3. Fallback to current character's live bags & open Character Bank tabs
+      counts, byCharacter, err = BuildOwnedCountsByCharacterFromLiveBags(wantedSet)
+      if counts then
+        sourceLabel = "Live Bags"
+      end
+    end
+  end
   if not counts then
     Print("Owned export failed: " .. tostring(err))
     return
@@ -1450,10 +1597,97 @@ local function ProcessCurrentPage()
 end
 
 local frame = CreateFrame("Frame")
-frame:RegisterEvent("AUCTION_ITEM_LIST_UPDATE")
+pcall(frame.RegisterEvent, frame, "AUCTION_ITEM_LIST_UPDATE")
+pcall(frame.RegisterEvent, frame, "COMMODITY_SEARCH_RESULTS_UPDATED")
+pcall(frame.RegisterEvent, frame, "ITEM_SEARCH_RESULTS_UPDATED")
 frame:RegisterEvent("GET_ITEM_INFO_RECEIVED")
 frame:RegisterEvent("UI_ERROR_MESSAGE")
+
+local function ProcessModernAhResults(itemId, isCommodity)
+  if not itemId or not C_AuctionHouse then return end
+  local rank = tonumber(GetSetting("priceRank", 3)) or 3
+  if rank < 1 then rank = 1 end
+  local entry = state.prices[itemId]
+  if not entry then
+    entry = { minUnitBuyoutCopper = nil, totalQuantity = 0, bestUnits = {} }
+    state.prices[itemId] = entry
+  end
+  if isCommodity and C_AuctionHouse.GetNumCommoditySearchResults and C_AuctionHouse.GetCommoditySearchResultInfo then
+    local n = C_AuctionHouse.GetNumCommoditySearchResults(itemId) or 0
+    for i = 1, math.min(n, 25) do
+      local info = C_AuctionHouse.GetCommoditySearchResultInfo(itemId, i)
+      if info and info.unitPrice and info.unitPrice > 0 then
+        local q = tonumber(info.quantity) or 1
+        entry.totalQuantity = (entry.totalQuantity or 0) + q
+        InsertSortedLimited(entry.bestUnits, info.unitPrice, rank)
+        if not entry.minUnitBuyoutCopper or info.unitPrice < entry.minUnitBuyoutCopper then
+          entry.minUnitBuyoutCopper = info.unitPrice
+        end
+      end
+    end
+  elseif (not isCommodity) and C_AuctionHouse.GetNumItemSearchResults and C_AuctionHouse.GetItemSearchResultInfo then
+    local itemKey = C_AuctionHouse.MakeItemKey(itemId)
+    local n = C_AuctionHouse.GetNumItemSearchResults(itemKey) or 0
+    for i = 1, math.min(n, 25) do
+      local info = C_AuctionHouse.GetItemSearchResultInfo(itemKey, i)
+      if info and info.buyoutAmount and info.buyoutAmount > 0 then
+        local q = tonumber(info.quantity) or 1
+        local unit = math.floor(info.buyoutAmount / math.max(1, q))
+        entry.totalQuantity = (entry.totalQuantity or 0) + q
+        InsertSortedLimited(entry.bestUnits, unit, rank)
+        if not entry.minUnitBuyoutCopper or unit < entry.minUnitBuyoutCopper then
+          entry.minUnitBuyoutCopper = unit
+        end
+      end
+    end
+  end
+end
+
+local function QueryModernNextItem()
+  if not state.running then return end
+  if not state.queue or #state.queue == 0 then
+    FinishScan()
+    return
+  end
+  if not IsAtAuctionHouse() then
+    Print("Auction House closed before scan finished. Saving partial results.")
+    FinishScan()
+    return
+  end
+  local itemId = table.remove(state.queue, 1)
+  state.currentItemId = itemId
+  state.awaiting = true
+  state.lastQueryToken = (state.lastQueryToken or 0) + 1
+  local thisToken = state.lastQueryToken
+  UpdateStatus()
+
+  local itemKey = C_AuctionHouse.MakeItemKey(itemId)
+  local ok = pcall(C_AuctionHouse.SendSearchQuery, itemKey, {}, false)
+  if not ok then
+    state.awaiting = false
+    C_Timer.After(0.25, QueryModernNextItem)
+    return
+  end
+  C_Timer.After(3.5, function()
+    if state.running and state.awaiting and state.lastQueryToken == thisToken then
+      state.awaiting = false
+      QueryModernNextItem()
+    end
+  end)
+end
+
 frame:SetScript("OnEvent", function(_, event, ...)
+  if (event == "COMMODITY_SEARCH_RESULTS_UPDATED" or event == "ITEM_SEARCH_RESULTS_UPDATED") and state.running and state.awaiting and state.modernMode then
+    local arg1 = ...
+    local respItemId = (type(arg1) == "table" and arg1.itemID) or tonumber(arg1)
+    if not respItemId or respItemId == state.currentItemId then
+      state.awaiting = false
+      ProcessModernAhResults(state.currentItemId, event == "COMMODITY_SEARCH_RESULTS_UPDATED")
+      C_Timer.After(0.25, QueryModernNextItem)
+    end
+    return
+  end
+
   if event == "AUCTION_ITEM_LIST_UPDATE" and state.running and state.awaiting then
     state.awaiting = false
     state.timeoutRetries = 0
@@ -1466,7 +1700,7 @@ frame:SetScript("OnEvent", function(_, event, ...)
   if event == "GET_ITEM_INFO_RECEIVED" and state.running and state.pendingItemInfoId then
     local receivedItemId = ...
     if not receivedItemId or receivedItemId == state.pendingItemInfoId then
-      local name = GetItemInfo(state.pendingItemInfoId)
+      local name = GetItemInfoCompat(state.pendingItemInfoId)
       if name then
         DebugPrint("GET_ITEM_INFO_RECEIVED: itemId=" .. tostring(state.pendingItemInfoId) .. " name=\"" .. tostring(name) .. "\"")
         state.pendingItemInfoId = nil
@@ -1488,13 +1722,39 @@ frame:SetScript("OnEvent", function(_, event, ...)
   end
 end)
 
+local function ImportPricesFromAuctionator(itemList)
+  if not IsAuctionatorReady() then return 0, itemList end
+  local priced = 0
+  local missing = {}
+  for _, itemId in ipairs(itemList or {}) do
+    local ok, price = pcall(Auctionator.API.v1.GetAuctionPriceByItemID, ADDON_NAME, itemId)
+    if ok and type(price) == "number" and price > 0 then
+      local copper = math.floor(price + 0.5)
+      state.prices[itemId] = {
+        minUnitBuyoutCopper = copper,
+        totalQuantity = 1,
+        bestUnits = { copper },
+      }
+      priced = priced + 1
+    else
+      table.insert(missing, itemId)
+    end
+  end
+  return priced, missing
+end
+
 local function StartScan(queueOverride)
-  if not IsAtAuctionHouse() then
+  local useModernOrAuctionator = IS_FOREVER or (QueryAuctionItems == nil and C_AuctionHouse ~= nil)
+
+  if (not useModernOrAuctionator) and (not IsAtAuctionHouse()) then
     Print("Open the Auction House first.")
     return
   end
 
-  EnsureBrowseTab()
+  if not useModernOrAuctionator then
+    EnsureBrowseTab()
+  end
+
   if type(queueOverride) == "table" then
     state.queue = {}
     for _, itemId in ipairs(queueOverride) do
@@ -1521,6 +1781,38 @@ local function StartScan(queueOverride)
   end
 
   StartSnapshot()
+  state.modernMode = false
+
+  -- Forever / modern AH path: pull from Auctionator instantaneously first, then optionally query C_AuctionHouse
+  if useModernOrAuctionator then
+    local totalQueued = #state.queue
+    local pricedFromAuc, remaining = ImportPricesFromAuctionator(state.queue)
+    if pricedFromAuc > 0 then
+      Print("Imported " .. tostring(pricedFromAuc) .. "/" .. tostring(totalQueued) .. " prices from Auctionator.")
+    end
+    if #remaining == 0 then
+      FinishScan()
+      return
+    end
+    if C_AuctionHouse and IsAtAuctionHouse() then
+      state.queue = remaining
+      state.total = #remaining
+      state.running = true
+      state.modernMode = true
+      UpdateStatus()
+      Print("Querying modern Auction House for " .. tostring(#remaining) .. " remaining item(s)...")
+      QueryModernNextItem()
+      return
+    end
+    if pricedFromAuc > 0 then
+      FinishScan()
+      return
+    end
+    Print("Open the Auction House (or run an Auctionator full scan first) to price items.")
+    state.running = false
+    return
+  end
+
   state.running = true
   UpdateStatus()
   Print("Starting scan...")

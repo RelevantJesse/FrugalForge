@@ -1,8 +1,10 @@
-﻿## Interface: 20501
+﻿## Interface: 16001, 20505, 20504, 20503, 20502, 20501
 ## Title: FrugalForge
-## Notes: In-game profession planner that reads AH scans and owned mats.
+## Notes: In-game profession planner that reads AH scans (or Auctionator) and owned mats (Syndicator/BagBrother/bags).
 ## Author: FrugalForge
-## Version: 1.1.4
+## Version: 1.2.0
+## OptionalDeps: Auctionator, Syndicator, BagBrother
+## X-Curse-Project-ID: 1453253
 ## SavedVariables: FrugalForgeDB, FrugalScanDB, FrugalScan_TargetItemIds
 
 FrugalForge_Data_VendorPrices.lua

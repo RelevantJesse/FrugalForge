@@ -494,6 +494,16 @@ end
 local function getProfessionList()
   local data = FrugalForgeData_Anniversary
   if not data or type(data.professions) ~= "table" then return {} end
+  local build = select(4, GetBuildInfo())
+  if type(build) == "number" and build >= 16000 and build < 20000 then
+    local filtered = {}
+    for _, p in ipairs(data.professions) do
+      if p and p.name ~= "Jewelcrafting" then
+        table.insert(filtered, p)
+      end
+    end
+    return filtered
+  end
   return data.professions
 end
 
@@ -2810,7 +2820,9 @@ local function createUi()
   ui.deltaBox:SetPoint("TOPLEFT", 375, y - 2)
   ui.deltaBox:SetAutoFocus(false)
   ui.deltaBox:SetNumeric(true)
-  ui.deltaBox:SetText(tostring(FrugalForgeDB.settings.targetSkill or 375))
+  local build = select(4, GetBuildInfo())
+  local defaultCap = (type(build) == "number" and build >= 16000 and build < 20000) and 300 or 375
+  ui.deltaBox:SetText(tostring(FrugalForgeDB.settings.targetSkill or defaultCap))
 
   ui.buildTargetsBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
   ui.buildTargetsBtn:SetSize(120, 22)
