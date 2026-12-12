@@ -1,3 +1,24 @@
+## 1.4.0 - 2026-12-12
+
+- Complete modern dark slate UI overhaul (`FrugalForgeUI.lua`): custom Profession Picker (learned professions sorted first with live skill), Skill Progress Bar, prominent Estimated Cost + Coverage header, and a 3-tab workspace (`Route`, `Shopping`, `Settings`) with quick-filter pills.
+- Polished expandable Step Cards with crafted item icons, skill-range pills, colored acquisition badges (`Trainer`, `Known`, `Vendor Recipe`, `AH / Drop`, `Prep / Smelt`), and inline reagent drawers.
+- First-class Transition / Smelt Materials tracking: cross-profession producers (`Copper Ore -> Copper Bar`, `Bronze Bar`, `Essences`, etc.) and same-profession intermediates now surface in a dedicated `PREP / TRANSITION MATERIALS` section with account-wide owned raw-mat readiness + partial smelt/craft hints on AH rows.
+- Fixed `copperToText` lexical scope error in `FrugalForge.lua`.
+- Updated release workflow to tag both WoW Forever (`1.60.1`) and Classic TBC Anniversary (`2.5.x`) automatically.
+
+## 1.3.0 - 2026-12-12
+
+- Auto-Live planning & debounced live refresh on `/frugal` open, bag changes, and skill-ups.
+- One-click **Buy Vendor Mats** inside `/frugal` and docked `FF: Buy Mats` button on Blizzard's Merchant window (`FrugalForgeActions.lua`).
+- One-click **Send to Auctionator** shopping list (`FrugalForge: <Profession>`) and **Search AH** integration.
+- Interactive shopping list rows with per-character owned mat tooltips, AH click-to-search, and Shift-click chat linking.
+- `Trainer / Known recipes only` filter with automatic trade-skill learned-recipe caching.
+- Replaced legacy `GetItemInfo` / `GetItemCount` / `GetSpellInfo` calls with `C_Item` / `C_Spell` shims for WoW Forever (`16001`).
+
+## 1.2.0 - 2026-12-11
+
+- Added WoW Forever (`16001` / `1.60.1`) support: Auctionator instant pricing, `C_AuctionHouse` search fallback, `Syndicator` / live `C_Container` owned mats, Vanilla `300` skill cap, and Jewelcrafting hidden on Forever.
+
 ## 1.1.4 - 2026-02-15
 
 - UI cleanup
