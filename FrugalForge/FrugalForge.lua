@@ -240,6 +240,21 @@ local function colorize(text, color)
   return color .. text .. "|r"
 end
 
+local function copperToText(c)
+  if not c then return "?" end
+  c = math.floor(c + 0.5)
+  local gold = math.floor(c / 10000)
+  local silver = math.floor((c % 10000) / 100)
+  local copper = c % 100
+  if gold > 0 then
+    return string.format("%dg %ds %dc", gold, silver, copper)
+  elseif silver > 0 then
+    return string.format("%ds %dc", silver, copper)
+  else
+    return string.format("%dc", copper)
+  end
+end
+
 local function getItemName(itemId)
   local data = FrugalForgeData_Anniversary
   if data and type(data.items) == "table" then
@@ -371,6 +386,10 @@ local function isRecipeNameKnown(name)
 end
 
 local function updateScanStatus()
+  if _G.FrugalForgeUI and type(_G.FrugalForgeUI.UpdateScanStatus) == "function" then
+    _G.FrugalForgeUI.UpdateScanStatus()
+    return
+  end
   if not ui.scanValue then return end
   local status = _G.FrugalScan_ScanStatus
   if status and status.running then
@@ -918,8 +937,12 @@ applyTargetsSafe = function(targets)
 end
 
 local function updateUi()
-  if not ui.frame then return end
   ensureDb()
+  if _G.FrugalForgeUI and type(_G.FrugalForgeUI.Update) == "function" then
+    _G.FrugalForgeUI.Update()
+    return
+  end
+  if not ui.frame then return end
 
   local snap = latestSnapshot()
   if snap and (snap.snapshotTimestampUtc or snap.generatedAtEpochUtc) then
@@ -1459,20 +1482,6 @@ local function buildMaps()
   return prices, priceCount, ownedMap, ownedCount, ownedByChar, snap, owned
 end
 
-local function copperToText(c)
-  if not c then return "?" end
-  local gold = math.floor(c / 10000)
-  local silver = math.floor((c % 10000) / 100)
-  local copper = c % 100
-  if gold > 0 then
-    return string.format("%dg %ds %dc", gold, silver, copper)
-  elseif silver > 0 then
-    return string.format("%ds %dc", silver, copper)
-  else
-    return string.format("%dc", copper)
-  end
-end
-
 generatePlan = function()
   ensureDb()
   local prices, priceCount, ownedMap, ownedCount, ownedByChar, snap, owned = buildMaps()
@@ -1837,7 +1846,7 @@ generatePlan = function()
     return false
   end
 
-  local function expandItem(itemId, qty, visited, leaf, intermediates)
+  local function expandItem(itemId, qty, visited, leaf, intermediates, producersOut)
     if not itemId or qty <= 0 then return end
     if not useIntermediates then
       leaf[itemId] = (leaf[itemId] or 0) + qty
@@ -1897,6 +1906,13 @@ generatePlan = function()
     local crafts = math.ceil(qty / outQty)
     if chosen.type == "recipe" then
       addIntermediate(intermediates, itemId, crafts)
+    elseif chosen.type == "producer" and type(producersOut) == "table" then
+      local pEntry = producersOut[itemId]
+      if not pEntry then
+        pEntry = { crafts = 0, outputQty = outQty, reagents = chosen.reagents }
+        producersOut[itemId] = pEntry
+      end
+      pEntry.crafts = pEntry.crafts + crafts
     end
     visited[itemId] = true
     for _, reg in ipairs(chosen.reagents or {}) do
@@ -1908,7 +1924,7 @@ generatePlan = function()
       else
         regId = tonumber(reg)
       end
-      expandItem(regId, regQty * crafts, visited, leaf, intermediates)
+      expandItem(regId, regQty * crafts, visited, leaf, intermediates, producersOut)
     end
     visited[itemId] = nil
   end
@@ -2179,12 +2195,13 @@ generatePlan = function()
 
       local leaf = {}
       local inter = {}
+      local prodUsed = {}
       local visited = {}
       for _, entry in ipairs(reagents) do
         local itemId = tonumber(entry.itemId or entry.id or entry[1])
         local qty = entry.qty or entry.quantity or 1
         if itemId and qty and qty > 0 then
-          expandItem(itemId, qty, visited, leaf, inter)
+          expandItem(itemId, qty, visited, leaf, inter, prodUsed)
         end
       end
 
@@ -2223,6 +2240,7 @@ generatePlan = function()
         outputItemId = r.createsItemId,
         leaf = leaf,
         inter = inter,
+        producersUsed = prodUsed,
         costPerCraft = costPerCraft,
         missing = missing,
         missingPriceCount = missingPriceCount,
@@ -2521,12 +2539,24 @@ generatePlan = function()
     end
   end
 
+  local producersAll = {}
   for _, r in ipairs(ranges) do
     for itemId, crafts in pairs(r.info.inter) do
       intermediatesAll[itemId] = (intermediatesAll[itemId] or 0) + crafts * (r.craftCount or 0)
       local needAt = intermediatesFirstNeedSkill[itemId]
       if not needAt or r.startSkill < needAt then
         intermediatesFirstNeedSkill[itemId] = r.startSkill
+      end
+    end
+    for itemId, pInfo in pairs(r.info.producersUsed or {}) do
+      local existing = producersAll[itemId]
+      if not existing then
+        existing = { crafts = 0, outputQty = pInfo.outputQty or 1, reagents = pInfo.reagents, firstSkill = r.startSkill }
+        producersAll[itemId] = existing
+      end
+      existing.crafts = existing.crafts + (pInfo.crafts or 0) * (r.craftCount or 0)
+      if r.startSkill < (existing.firstSkill or 9999) then
+        existing.firstSkill = r.startSkill
       end
     end
   end
@@ -2539,7 +2569,15 @@ generatePlan = function()
   end
   table.sort(rodSteps, function(a, b) return a.sortKey < b.sortKey end)
   for _, entry in ipairs(rodSteps) do
-    table.insert(stepEntries, { startSkill = entry.sortKey, endSkill = entry.sortKey, text = entry.text, breakdown = nil })
+    table.insert(stepEntries, {
+      kind = "rod",
+      startSkill = entry.sortKey,
+      endSkill = entry.sortKey,
+      recipeName = entry.text,
+      acquisition = "prep",
+      text = entry.text,
+      breakdown = nil,
+    })
   end
   for _, r in ipairs(ranges) do
     local displayStart = r.startSkill
@@ -2549,6 +2587,7 @@ generatePlan = function()
     local rangeCost = 0
     local rangeMissing = 0
     local breakdownLines = {}
+    local reagentRows = {}
     if r.info.requiresRecipe and not isRecipeKnown(r.info) then
       recipeNeeds[r.info.recipe.recipeId or r.info.name or "recipe"] = r.info
     end
@@ -2636,28 +2675,57 @@ generatePlan = function()
         buy,
         priceText,
         totalText))
+      table.insert(reagentRows, {
+        itemId = itemKey,
+        name = getItemName(itemKey),
+        need = need,
+        owned = ownedQty,
+        buy = buy,
+        unitPrice = price,
+        totalCost = price and (price * buy) or nil,
+        isVendor = isVendorItem(itemKey),
+      })
     end
+    table.sort(reagentRows, function(a, b) return tostring(a.name or "") < tostring(b.name or "") end)
     local costText = copperToText(math.floor(rangeCost + 0.5))
     if rangeMissing > 0 then
       costText = costText .. " (missing prices)"
     end
-    local recipeTag
+    local recipeTag, acquisition
     if not r.info.requiresRecipe then
       recipeTag = " |cff93c5fd[Trainer]|r"
+      acquisition = "trainer"
     elseif isRecipeKnown(r.info) then
       recipeTag = " |cff4ade80[Known]|r"
+      acquisition = "known"
     elseif r.info.recipeVendorPrice then
       recipeTag = " |cfffbbf24[Vendor Recipe]|r"
+      acquisition = "vendor_recipe"
     else
       recipeTag = " |cfff87171[AH/Drop Recipe]|r"
+      acquisition = "drop_recipe"
     end
-    table.insert(stepEntries, { startSkill = displayStart, endSkill = displayEnd, text = string.format("(%s%d) %s%s%s: cost %s",
-      craftPrefix,
-      craftCount,
-      r.info.name,
-      skillText,
-      recipeTag,
-      costText), breakdown = breakdownLines })
+    table.insert(stepEntries, {
+      kind = "craft",
+      startSkill = displayStart,
+      endSkill = displayEnd,
+      recipeName = r.info.name,
+      outputItemId = r.info.outputItemId,
+      craftCount = craftCount,
+      craftPrefix = craftPrefix,
+      acquisition = acquisition,
+      rangeCost = math.floor(rangeCost + 0.5),
+      rangeMissing = rangeMissing,
+      reagentRows = reagentRows,
+      text = string.format("(%s%d) %s%s%s: cost %s",
+        craftPrefix,
+        craftCount,
+        r.info.name,
+        skillText,
+        recipeTag,
+        costText),
+      breakdown = breakdownLines,
+    })
   end
 
   local ownedRemaining = {}
@@ -2712,6 +2780,8 @@ generatePlan = function()
     reagentKinds[itemId] = true
   end
   local extraLines = {}
+  local prepItems = {}
+  local prepSeen = {}
   for itemId, crafts in pairs(intermediatesAll) do
     local skillCrafts = craftsByOutput[itemId] or 0
     local extra = crafts - skillCrafts
@@ -2720,17 +2790,116 @@ generatePlan = function()
       local outputQty = (recipe and recipe.createsQuantity) or 1
       if outputQty <= 0 then outputQty = 1 end
       local qtyNeeded = math.ceil(extra * outputQty)
-      local ownedQty = ownedMap[itemId] or 0
+      local ownedQty = getOwnedCount(itemId, "shopping")
       if qtyNeeded > ownedQty then
         local totalNeeded = qtyNeeded
+        local needToMake = math.max(0, totalNeeded - ownedQty)
+        local craftsToMake = math.ceil(needToMake / outputQty)
         local needSkill = intermediatesFirstNeedSkill[itemId] or (recipe and recipe.minSkill) or 0
         table.insert(extraLines, {
           sortKey = needSkill,
+          kind = "prep",
+          outputItemId = itemId,
+          recipeName = "Craft " .. tostring(getItemName(itemId)),
+          craftCount = needToMake,
+          ownedOutput = ownedQty,
+          totalNeeded = totalNeeded,
+          acquisition = "prep",
           text = string.format("- Craft until you have %d %s (%d) (have %d)", totalNeeded, getItemName(itemId), itemId, ownedQty)
+        })
+        local inputs = {}
+        local allOwned = true
+        if recipe then
+          for _, reg in ipairs(getRecipeReagents(recipe)) do
+            local rId = tonumber(reg.itemId or reg.id or reg[1])
+            local rQty = (reg.qty or reg.quantity or 1) * craftsToMake
+            if rId then
+              local rOwned = getOwnedCount(rId, "shopping")
+              if rOwned < rQty then allOwned = false end
+              table.insert(inputs, {
+                itemId = rId,
+                name = getItemName(rId),
+                needQty = rQty,
+                ownedQty = rOwned,
+                byChar = ownedByChar[rId],
+              })
+            end
+          end
+        end
+        prepSeen[itemId] = true
+        table.insert(prepItems, {
+          itemId = itemId,
+          name = getItemName(itemId),
+          kind = "craft",
+          totalNeed = totalNeeded,
+          ownedOutput = ownedQty,
+          needToMake = needToMake,
+          inputs = inputs,
+          allInputsOwned = allOwned,
+          firstSkill = needSkill,
         })
       end
     end
   end
+  for itemId, pInfo in pairs(producersAll) do
+    if not prepSeen[itemId] then
+      local outQty = math.max(1, pInfo.outputQty or 1)
+      local qtyNeeded = math.ceil((pInfo.crafts or 0) * outQty)
+      local ownedQty = getOwnedCount(itemId, "shopping")
+      local needToMake = math.max(0, qtyNeeded - ownedQty)
+      if needToMake > 0 then
+        local craftsToMake = math.ceil(needToMake / outQty)
+        local inputs = {}
+        local allOwned = true
+        for _, reg in ipairs(pInfo.reagents or {}) do
+          local rId = tonumber(reg.itemId or reg.id or reg[1])
+          local rQty = (reg.qty or reg.quantity or 1) * craftsToMake
+          if rId then
+            local rOwned = getOwnedCount(rId, "shopping")
+            if rOwned < rQty then allOwned = false end
+            table.insert(inputs, {
+              itemId = rId,
+              name = getItemName(rId),
+              needQty = rQty,
+              ownedQty = rOwned,
+              byChar = ownedByChar[rId],
+            })
+          end
+        end
+        local itemName = getItemName(itemId)
+        local isSmelt = type(itemName) == "string" and string.find(itemName, "Bar", 1, true) ~= nil
+        prepSeen[itemId] = true
+        table.insert(prepItems, {
+          itemId = itemId,
+          name = itemName,
+          kind = isSmelt and "smelt" or "convert",
+          totalNeed = qtyNeeded,
+          ownedOutput = ownedQty,
+          needToMake = needToMake,
+          inputs = inputs,
+          allInputsOwned = allOwned,
+          firstSkill = pInfo.firstSkill or currentSkill,
+        })
+        table.insert(extraLines, {
+          sortKey = pInfo.firstSkill or currentSkill,
+          kind = "prep",
+          outputItemId = itemId,
+          recipeName = (isSmelt and "Smelt " or "Convert ") .. tostring(itemName),
+          craftCount = needToMake,
+          ownedOutput = ownedQty,
+          totalNeeded = qtyNeeded,
+          acquisition = "prep",
+          text = string.format("- %s %d %s (have %d)", isSmelt and "Smelt" or "Convert", needToMake, itemName, ownedQty),
+        })
+      end
+    end
+  end
+  table.sort(prepItems, function(a, b)
+    if (a.firstSkill or 0) == (b.firstSkill or 0) then
+      return tostring(a.name or "") < tostring(b.name or "")
+    end
+    return (a.firstSkill or 0) < (b.firstSkill or 0)
+  end)
   table.sort(extraLines, function(a, b)
     if a.sortKey == b.sortKey then return a.text < b.text end
     return a.sortKey < b.sortKey
@@ -2740,13 +2909,39 @@ generatePlan = function()
   local iExtra = 1
   for _, step in ipairs(stepEntries) do
     while iExtra <= #extraLines and extraLines[iExtra].sortKey <= step.endSkill do
-      table.insert(mergedSteps, { text = extraLines[iExtra].text, breakdown = nil, startSkill = extraLines[iExtra].sortKey, endSkill = extraLines[iExtra].sortKey })
+      local ex = extraLines[iExtra]
+      table.insert(mergedSteps, {
+        kind = ex.kind or "prep",
+        outputItemId = ex.outputItemId,
+        recipeName = ex.recipeName or ex.text,
+        craftCount = ex.craftCount,
+        ownedOutput = ex.ownedOutput,
+        totalNeeded = ex.totalNeeded,
+        acquisition = ex.acquisition or "prep",
+        text = ex.text,
+        breakdown = nil,
+        startSkill = ex.sortKey,
+        endSkill = ex.sortKey,
+      })
       iExtra = iExtra + 1
     end
     table.insert(mergedSteps, step)
   end
   while iExtra <= #extraLines do
-    table.insert(mergedSteps, { text = extraLines[iExtra].text, breakdown = nil, startSkill = extraLines[iExtra].sortKey, endSkill = extraLines[iExtra].sortKey })
+    local ex = extraLines[iExtra]
+    table.insert(mergedSteps, {
+      kind = ex.kind or "prep",
+      outputItemId = ex.outputItemId,
+      recipeName = ex.recipeName or ex.text,
+      craftCount = ex.craftCount,
+      ownedOutput = ex.ownedOutput,
+      totalNeeded = ex.totalNeeded,
+      acquisition = ex.acquisition or "prep",
+      text = ex.text,
+      breakdown = nil,
+      startSkill = ex.sortKey,
+      endSkill = ex.sortKey,
+    })
     iExtra = iExtra + 1
   end
   local stepLinesText = {}
@@ -3155,13 +3350,73 @@ generatePlan = function()
     table.insert(summaryLines, "Owned snapshot is older than current targets. Run /frugal owned to refresh.")
   end
 
+  -- Compute partial transition-mat hints (e.g. player owns Copper Ore while shopping list asks for Copper Bars)
+  local totalAhCost = 0
+  local totalVendorCost = 0
+  local readyCount = 0
+  local buyCount = 0
+  for _, sItem in ipairs(shoppingItems) do
+    local needBuy = tonumber(sItem.needToBuy) or 0
+    if needBuy <= 0 then
+      readyCount = readyCount + 1
+    else
+      buyCount = buyCount + 1
+      if sItem.totalCost then
+        if sItem.isVendor then
+          totalVendorCost = totalVendorCost + sItem.totalCost
+        else
+          totalAhCost = totalAhCost + sItem.totalCost
+        end
+      end
+      if sItem.itemId and not sItem.isVendor and not sItem.isRecipe then
+        local opts = getCraftOptions(sItem.itemId)
+        for _, opt in ipairs(opts) do
+          if opt and type(opt.reagents) == "table" and #opt.reagents > 0 then
+            local maxCrafts = math.huge
+            local inputSummaries = {}
+            for _, reg in ipairs(opt.reagents) do
+              local rId = tonumber(reg.itemId or reg.id or reg[1])
+              local rPer = math.max(1, reg.qty or reg.quantity or 1)
+              local rOwned = rId and getOwnedCount(rId, "shopping") or 0
+              local c = math.floor(rOwned / rPer)
+              if c < maxCrafts then maxCrafts = c end
+              if rId and rOwned > 0 then
+                table.insert(inputSummaries, string.format("%d %s", rOwned, getItemName(rId)))
+              end
+            end
+            if maxCrafts > 0 and maxCrafts < math.huge then
+              local outQty = math.max(1, opt.outputQty or 1)
+              local canMake = math.min(math.ceil(needBuy), maxCrafts * outQty)
+              if canMake > 0 then
+                sItem.transitionHint = {
+                  canMake = canMake,
+                  summary = table.concat(inputSummaries, " + "),
+                  verb = (opt.type == "producer") and "Smelt/Convert" or "Craft",
+                }
+                break
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
   FrugalForgeDB.lastPlan = {
     generatedAt = ts(),
     generatedAtEpochUtc = time(),
+    professionId = FrugalForgeDB.settings.selectedProfessionId,
     professionName = targetProfessionName,
+    currentSkill = currentSkill,
+    targetSkill = targetSkill,
+    maxSkill = maxRank or ((type(select(4, GetBuildInfo())) == "number" and select(4, GetBuildInfo()) >= 16000 and select(4, GetBuildInfo()) < 20000) and 300 or 375),
     snapshotTimestampUtc = snap and snap.snapshotTimestampUtc or nil,
     ownedTimestampUtc = owned and owned.snapshotTimestampUtc or nil,
     totalCostCopper = totalCost,
+    totalAhCostCopper = math.floor(totalAhCost + 0.5),
+    totalVendorCostCopper = math.floor(totalVendorCost + 0.5),
+    readyCount = readyCount,
+    buyCount = buyCount,
     missingPriceItemCount = missingCount,
     coveragePercent = coverage,
     reagentKinds = totalKinds,
@@ -3169,6 +3424,7 @@ generatePlan = function()
     staleWarning = staleWarn,
     stepsText = table.concat(stepLines, "\n"),
     steps = mergedSteps,
+    prepItems = prepItems,
     shoppingItems = shoppingItems,
     shoppingText = table.concat(shoppingLines, "\n"),
     summaryText = table.concat(summaryLines, "\n"),
@@ -3246,7 +3502,9 @@ runLivePipeline = function(opts)
 
   local build = select(4, GetBuildInfo())
   local defaultCap = (type(build) == "number" and build >= 16000 and build < 20000) and 300 or 375
-  local targetSkill = tonumber(ui.deltaBox and ui.deltaBox:GetText() or "") or FrugalForgeDB.settings.targetSkill or defaultCap
+  local uiTarget = (_G.FrugalForgeUI and type(_G.FrugalForgeUI.GetTargetSkillInput) == "function" and _G.FrugalForgeUI.GetTargetSkillInput())
+    or tonumber(ui.deltaBox and ui.deltaBox:GetText() or "")
+  local targetSkill = uiTarget or FrugalForgeDB.settings.targetSkill or defaultCap
   if targetSkill < 1 then targetSkill = defaultCap end
   FrugalForgeDB.settings.targetSkill = targetSkill
 
@@ -3301,7 +3559,8 @@ local liveRefreshToken = 0
 requestLiveRefresh = function(delay, forceTargets)
   ensureDb()
   if FrugalForgeDB.settings.autoLive == false then return end
-  local shown = ui.frame and ui.frame:IsShown()
+  local shown = (_G.FrugalForgeUI and type(_G.FrugalForgeUI.IsShown) == "function" and _G.FrugalForgeUI.IsShown())
+    or (ui.frame and ui.frame:IsShown())
   local atMerchant = _G.FrugalForgeActions and _G.FrugalForgeActions.IsAtMerchant and _G.FrugalForgeActions.IsAtMerchant()
   if (not shown) and (not atMerchant) then return end
 
@@ -3310,7 +3569,8 @@ requestLiveRefresh = function(delay, forceTargets)
   local wait = tonumber(delay) or 0.4
   local function fire()
     if token ~= liveRefreshToken then return end
-    local stillShown = ui.frame and ui.frame:IsShown()
+    local stillShown = (_G.FrugalForgeUI and type(_G.FrugalForgeUI.IsShown) == "function" and _G.FrugalForgeUI.IsShown())
+      or (ui.frame and ui.frame:IsShown())
     local stillMerchant = _G.FrugalForgeActions and _G.FrugalForgeActions.IsAtMerchant and _G.FrugalForgeActions.IsAtMerchant()
     if stillShown or stillMerchant then
       runLivePipeline({ forceTargets = forceTargets == true })
@@ -3325,6 +3585,10 @@ end
 _G.FrugalForge_RequestLiveRefresh = requestLiveRefresh
 
 updateActionButtons = function()
+  if _G.FrugalForgeUI and type(_G.FrugalForgeUI.UpdateActionButtons) == "function" then
+    _G.FrugalForgeUI.UpdateActionButtons()
+    return
+  end
   local actions = _G.FrugalForgeActions
   if ui.sendAucBtn then
     local ahItems = actions and actions.GetRemainingAhItems and actions.GetRemainingAhItems() or {}
@@ -3362,6 +3626,10 @@ end
 _G.FrugalForge_UpdateActionButtons = updateActionButtons
 
 local function createUi()
+  if _G.FrugalForgeUI and type(_G.FrugalForgeUI.Create) == "function" then
+    ui.frame = _G.FrugalForgeUI.Create()
+    return
+  end
   if ui.frame then return end
 
   local f = CreateFrame("Frame", "FrugalForgeFrame", UIParent, "BasicFrameTemplateWithInset")
@@ -3898,6 +4166,10 @@ local function createUi()
 end
 
 local function toggleUi()
+  if _G.FrugalForgeUI and type(_G.FrugalForgeUI.Toggle) == "function" then
+    _G.FrugalForgeUI.Toggle()
+    return
+  end
   createUi()
   if ui.frame:IsShown() then
     ui.frame:Hide()
@@ -3920,6 +4192,10 @@ end
 
 
 applyFontSize = function()
+  if _G.FrugalForgeUI and type(_G.FrugalForgeUI.Update) == "function" then
+    _G.FrugalForgeUI.Update()
+    return
+  end
   if not ui.frame then return end
   local fontFile, _, fontFlags = GameFontHighlightSmall:GetFont()
   local size = tonumber(FrugalForgeDB.settings.fontSize) or 12
@@ -4236,6 +4512,122 @@ SlashCmdList["FRUGALFORGE"] = function(msg)
   toggleUi()
 end
 
+-- Export clean controller bridge for FrugalForgeUI.lua
+_G.FrugalForgeApp = {
+  getProfessionList = getProfessionList,
+  getProfessionById = getProfessionById,
+  hasProfession = hasProfession,
+  runLivePipeline = runLivePipeline,
+  generatePlan = generatePlan,
+  buildTargetsFromUi = buildTargetsFromUi,
+  copperToText = copperToText,
+  latestSnapshot = latestSnapshot,
+  latestOwned = latestOwned,
+  fmtAge = fmtAge,
+  getSnapshotEpoch = getSnapshotEpoch,
+  onProfessionSelected = function(profId)
+    FrugalForgeDB.settings.selectedProfessionId = profId
+    local function regen()
+      if FrugalForgeDB.settings.autoLive ~= false then
+        runLivePipeline({ forceTargets = true })
+      else
+        buildTargetsFromUi()
+        generatePlan()
+      end
+    end
+    if C_Timer and C_Timer.After then
+      C_Timer.After(0.05, regen)
+    else
+      regen()
+    end
+  end,
+  scanAh = function()
+    local scanTargets = FrugalForgeDB.scanTargets or FrugalForgeDB.targets
+    if scanTargets and type(scanTargets.reagentIds) == "table" then
+      FrugalScan_TargetItemIds = sanitizeReagentIds(scanTargets.reagentIds)
+    end
+    if type(SlashCmdList) == "table" and SlashCmdList["FRUGALSCAN"] then
+      SlashCmdList["FRUGALSCAN"]("start")
+      if FrugalForgeDB.settings.autoLive ~= false and C_Timer and C_Timer.After then
+        C_Timer.After(0.25, function() runLivePipeline() end)
+      end
+    else
+      log("Scanner not loaded.")
+    end
+  end,
+  scanMissing = function()
+    local ids = {}
+    local missing = FrugalForgeDB.lastPlan and FrugalForgeDB.lastPlan.missingPriceItemIds or nil
+    if type(missing) == "table" and #missing > 0 then
+      for _, itemId in ipairs(missing) do
+        local n = tonumber(itemId)
+        if n and n > 0 and not NO_SCAN_REAGENT_IDS[n] and (isQualityAtMost(n, QUALITY_UNCOMMON) or isEnchantShard(n)) then
+          table.insert(ids, n)
+        end
+      end
+    else
+      local scanTargets = FrugalForgeDB.scanTargets or FrugalForgeDB.targets
+      if scanTargets and type(scanTargets.reagentIds) == "table" then
+        local prices = buildPriceMap()
+        for _, itemId in ipairs(scanTargets.reagentIds) do
+          local n = tonumber(itemId)
+          if n and n > 0 and not NO_SCAN_REAGENT_IDS[n] and not prices[n] and not isVendorItem(n) and (isQualityAtMost(n, QUALITY_UNCOMMON) or isEnchantShard(n)) then
+            table.insert(ids, n)
+          end
+        end
+      end
+    end
+    if #ids == 0 then
+      log("No missing-price items to scan.")
+      return
+    end
+    FrugalScan_TargetItemIds = ids
+    FrugalScan_ForceTargetItemIds = true
+    log("Scanning missing prices (" .. tostring(#ids) .. " items)...")
+    if type(SlashCmdList) == "table" and SlashCmdList["FRUGALSCAN"] then
+      SlashCmdList["FRUGALSCAN"]("start")
+    end
+  end,
+  importOwned = function()
+    if type(SlashCmdList) == "table" and SlashCmdList["FRUGALSCAN"] then
+      SlashCmdList["FRUGALSCAN"]("owned")
+      generatePlan()
+    end
+  end,
+  exportPlan = function()
+    local plan = FrugalForgeDB.lastPlan
+    if not plan then
+      log("No plan to export. Generate a plan first.")
+      return
+    end
+    local text = {}
+    table.insert(text, "Plan:")
+    if type(plan.steps) == "table" then
+      for _, step in ipairs(plan.steps) do
+        if step and step.text then
+          table.insert(text, tostring(step.text):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""))
+          if step.breakdown then
+            for _, line in ipairs(step.breakdown) do
+              table.insert(text, line)
+            end
+          end
+        end
+      end
+    else
+      table.insert(text, plan.stepsText or "")
+    end
+    table.insert(text, "")
+    table.insert(text, "Shopping List:")
+    table.insert(text, plan.shoppingText or "")
+    showTextFrame(table.concat(text, "\n"), "Export Plan")
+  end,
+  showDebug = function()
+    if SlashCmdList and SlashCmdList["FRUGALFORGE"] then
+      SlashCmdList["FRUGALFORGE"]("debug")
+    end
+  end,
+}
+
 local eventFrame = CreateFrame("Frame")
 eventFrame:RegisterEvent("ADDON_LOADED")
 pcall(eventFrame.RegisterEvent, eventFrame, "BAG_UPDATE_DELAYED")
@@ -4257,7 +4649,7 @@ eventFrame:SetScript("OnEvent", function(_, event, addon)
       })
     end
     updateUi()
-    print("|cff7dd3fcFrugalForge|r v1.3.0 loaded. Use /frugal to open.")
+    print("|cff7dd3fcFrugalForge|r v1.4.0 loaded. Use /frugal to open.")
   elseif event == "TRADE_SKILL_SHOW" or event == "TRADE_SKILL_LIST_UPDATE" then
     scanKnownTradeSkillRecipes()
     requestLiveRefresh(0.4, false)

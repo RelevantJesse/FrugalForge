@@ -62,7 +62,7 @@ jobs:
         env:
           VERSION: ${{ steps.zip.outputs.version }}
 
-      - name: Resolve CurseForge TBC version IDs
+      - name: Resolve CurseForge TBC + Forever version IDs
         id: cf_versions
         run: |
           set -e
@@ -76,23 +76,20 @@ jobs:
           if [ -z "$tbc_type_id" ] || [ "$tbc_type_id" = "null" ]; then
             tbc_type_id=$(echo "$versions" | jq -r '.[] | select((.name|ascii_downcase) | test("burning crusade")) | .gameVersionTypeID' | head -n 1)
           fi
-          if [ -z "$tbc_type_id" ] || [ "$tbc_type_id" = "null" ]; then
-            echo "Failed to resolve TBC version type id" >&2
-            echo "Sample versions:" >&2
-            echo "$versions" | jq -r '.[] | "\(.gameVersionTypeID)\t\(.name)"' | head -n 30 >&2
+          forever_ids=$(echo "$versions" | jq -r '.[] | select(.name|test("^1\\.60\\.")) | .id' | paste -sd "," -)
+          tbc_versions=""
+          if [ -n "$tbc_type_id" ] && [ "$tbc_type_id" != "null" ]; then
+            tbc_versions=$(echo "$versions" \
+              | jq -r --argjson type "$tbc_type_id" '.[] | select(.gameVersionTypeID==$type) | .id' \
+              | paste -sd "," -)
+          fi
+          all_versions=$(printf "%s,%s" "$forever_ids" "$tbc_versions" | tr ',' '\n' | awk 'NF && !seen[$0]++' | paste -sd "," -)
+          if [ -z "$all_versions" ]; then
+            echo "Failed to resolve CurseForge gameVersion IDs" >&2
             exit 1
           fi
-
-          tbc_versions=$(echo "$versions" \
-            | jq -r --argjson type "$tbc_type_id" '.[] | select(.gameVersionTypeID==$type) | .id' \
-            | paste -sd "," -)
-          if [ -z "$tbc_versions" ]; then
-            echo "Failed to resolve TBC gameVersion IDs" >&2
-            exit 1
-          fi
-
-          echo "tbc_type_id=$tbc_type_id" >> $GITHUB_OUTPUT
-          echo "tbc_versions=$tbc_versions" >> $GITHUB_OUTPUT
+          echo "Resolved Forever IDs: $forever_ids | TBC IDs: $tbc_versions"
+          echo "game_versions=$all_versions" >> $GITHUB_OUTPUT
         env:
           CURSEFORGE_API_TOKEN: ${{ secrets.CURSEFORGE_API_TOKEN }}
 
@@ -130,12 +127,6 @@ jobs:
               "displayName": f"FrugalForge {version}",
               "releaseType": release_type,
           }
-          game_version_type_id = os.environ.get("CURSEFORGE_GAME_VERSION_TYPE_ID")
-          if game_version_type_id:
-              try:
-                  data["gameVersionTypeId"] = int(game_version_type_id)
-              except ValueError:
-                  pass
           game_versions_raw = os.environ.get("CURSEFORGE_GAME_VERSION_IDS") or ""
           if game_versions_raw:
               ids = []
@@ -157,8 +148,7 @@ jobs:
           RELEASE_TYPE: ${{ github.event.inputs.release_type || 'release' }}
           CHANGELOG: ${{ github.event.inputs.changelog }}
           VERSION: ${{ steps.zip.outputs.version }}
-          CURSEFORGE_GAME_VERSION_TYPE_ID: ${{ steps.cf_versions.outputs.tbc_type_id }}
-          CURSEFORGE_GAME_VERSION_IDS: ${{ steps.cf_versions.outputs.tbc_versions }}
+          CURSEFORGE_GAME_VERSION_IDS: ${{ steps.cf_versions.outputs.game_versions }}
 
       - name: Upload to CurseForge
         run: |

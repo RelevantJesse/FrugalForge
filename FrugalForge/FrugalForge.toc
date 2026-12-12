@@ -1,8 +1,8 @@
 ﻿## Interface: 16001, 20505, 20504, 20503, 20502, 20501
 ## Title: FrugalForge
-## Notes: Live profession leveling optimizer with opportunity-cost owned mats, one-click vendor auto-buy, and Auctionator integration.
-## Author: FrugalForge
-## Version: 1.3.0
+## Notes: Modern profession leveling optimizer with transition-mat smelting/crafting, opportunity-cost owned mats, one-click vendor auto-buy, and Auctionator integration.
+## Author: RelevantJesse
+## Version: 1.4.0
 ## OptionalDeps: Auctionator, Syndicator, BagBrother
 ## X-Curse-Project-ID: 1453253
 ## SavedVariables: FrugalForgeDB, FrugalScanDB, FrugalScan_TargetItemIds
@@ -12,4 +12,5 @@ FrugalForge_Data_Producers.lua
 FrugalForge_Data_Anniversary.lua
 FrugalForgeScan.lua
 FrugalForgeActions.lua
+FrugalForgeUI.lua
 FrugalForge.lua
