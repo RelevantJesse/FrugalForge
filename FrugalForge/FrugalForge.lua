@@ -1,5 +1,10 @@
 local ADDON_NAME = ... or "FrugalForge"
 
+local GetItemInfoCompat = (C_Item and C_Item.GetItemInfo) or GetItemInfo
+local GetItemCountCompat = (C_Item and C_Item.GetItemCount) or GetItemCount
+local GetItemIconCompat = (C_Item and C_Item.GetItemIconByID) or GetItemIcon
+local InsertLinkCompat = (ChatFrameUtil and ChatFrameUtil.InsertLink) or ChatEdit_InsertLink
+
 local function ts()
   return date("%Y-%m-%d %H:%M:%S", time())
 end
@@ -72,8 +77,8 @@ local function isEnchantShard(itemId)
   if ENCHANT_SHARD_IDS[itemId] then return true end
   local data = _G.FrugalForgeData_Anniversary
   local name = data and data.items and data.items[itemId]
-  if not name and type(GetItemInfo) == "function" then
-    name = GetItemInfo(itemId)
+  if not name and type(GetItemInfoCompat) == "function" then
+    name = GetItemInfoCompat(itemId)
   end
   if not name then return false end
   return string.find(name, "Shard", 1, true) ~= nil
@@ -248,8 +253,8 @@ local QUALITY_COMMON = 1
 local QUALITY_UNCOMMON = 2
 
 local function getItemQuality(itemId)
-  if not itemId then return nil end
-  local _, _, quality = GetItemInfo(itemId)
+  if not itemId or type(GetItemInfoCompat) ~= "function" then return nil end
+  local _, _, quality = GetItemInfoCompat(itemId)
   return quality
 end
 
@@ -283,9 +288,6 @@ local runLivePipeline
 local requestLiveRefresh
 local generatePlan
 local optionsPanel = nil
-
-local GetItemIconCompat = (C_Item and C_Item.GetItemIconByID) or GetItemIcon
-local GetItemInfoCompat = (C_Item and C_Item.GetItemInfo) or GetItemInfo
 
 local function getCharKey()
   local name = (type(UnitName) == "function" and UnitName("player")) or "Player"
@@ -342,7 +344,21 @@ local function isRecipeNameKnown(name)
   if type(store) == "table" and store[string.lower(name)] == true then
     return true
   end
-  if type(GetSpellInfo) == "function" then
+  if C_Spell and type(C_Spell.GetSpellInfo) == "function" then
+    local ok, sInfo = pcall(C_Spell.GetSpellInfo, name)
+    local spellId = ok and type(sInfo) == "table" and sInfo.spellID or nil
+    if spellId then
+      if C_SpellBook and type(C_SpellBook.IsSpellKnown) == "function" and C_SpellBook.IsSpellKnown(spellId) then
+        return true
+      end
+      if type(IsSpellKnown) == "function" and IsSpellKnown(spellId) then
+        return true
+      end
+      if type(IsPlayerSpell) == "function" and IsPlayerSpell(spellId) then
+        return true
+      end
+    end
+  elseif type(GetSpellInfo) == "function" then
     local _, _, _, _, _, _, spellId = GetSpellInfo(name)
     if spellId and type(IsSpellKnown) == "function" and IsSpellKnown(spellId) then
       return true
@@ -1203,8 +1219,8 @@ local function updateUi()
           row:SetScript("OnClick", function()
             if IsShiftKeyDown and IsShiftKeyDown() and item.itemId then
               local link = type(GetItemInfoCompat) == "function" and select(2, GetItemInfoCompat(item.itemId))
-              if link and ChatEdit_InsertLink then
-                ChatEdit_InsertLink(link)
+              if link and type(InsertLinkCompat) == "function" then
+                InsertLinkCompat(link)
               end
               return
             end
@@ -1311,7 +1327,7 @@ local function buildMaps()
   end
 
   -- Augment owned counts with current character inventory/bank for target reagents
-  if GetItemCount then
+  if type(GetItemCountCompat) == "function" then
     local ids = nil
     if type(FrugalForgeDB) == "table" and type(FrugalForgeDB.targets) == "table" then
       ids = FrugalForgeDB.targets.reagentIds
@@ -1384,7 +1400,7 @@ local function buildMaps()
       for _, itemId in ipairs(ids) do
         local n = tonumber(itemId)
         if n and n > 0 then
-          local count = GetItemCount(n, true) or 0
+          local count = GetItemCountCompat(n, true) or 0
           if count > 0 then
             ownedMap[n] = math.max(ownedMap[n] or 0, count)
           end
@@ -1422,11 +1438,11 @@ local function buildMaps()
       end
     end
   end
-  if GetItemCount then
+  if type(GetItemCountCompat) == "function" then
     local selfName = (type(UnitName) == "function" and UnitName("player")) or "Current"
     for itemId, totalQty in pairs(ownedMap) do
       if totalQty and totalQty > 0 then
-        local liveSelf = GetItemCount(itemId, true) or 0
+        local liveSelf = GetItemCountCompat(itemId, true) or 0
         if liveSelf > 0 then
           ownedByChar[itemId] = ownedByChar[itemId] or {}
           if FrugalForgeDB.settings and FrugalForgeDB.settings.currentCharOnlySelection then
@@ -1554,8 +1570,8 @@ generatePlan = function()
     local cached = liveOwnedCache[itemId]
     if cached ~= nil then return cached end
     local live = 0
-    if GetItemCount then
-      live = GetItemCount(itemId, true) or 0
+    if type(GetItemCountCompat) == "function" then
+      live = GetItemCountCompat(itemId, true) or 0
     end
     liveOwnedCache[itemId] = live
     return live
@@ -1606,8 +1622,8 @@ generatePlan = function()
   end
 
   local function itemLinkOrName(itemId)
-    if type(GetItemInfo) == "function" then
-      local link = select(2, GetItemInfo(itemId))
+    if type(GetItemInfoCompat) == "function" then
+      local link = select(2, GetItemInfoCompat(itemId))
       if link then return link end
     end
     return getItemName(itemId)
@@ -3815,7 +3831,7 @@ local function createUi()
     local ownedCount = owned and type(owned.items) == "table" and #owned.items or 0
     local prices, _, ownedMap = buildMaps()
     local essenceOwned = ownedMap and ownedMap[11175] or 0
-    local essenceCount = (GetItemCount and GetItemCount(11175, true)) or 0
+    local essenceCount = (type(GetItemCountCompat) == "function" and GetItemCountCompat(11175, true)) or 0
     local selectedId = FrugalForgeDB.settings.selectedProfessionId
     local selectedProf = selectedId and getProfessionById(selectedId) or nil
     local debugLines = {
@@ -4130,7 +4146,7 @@ SlashCmdList["FRUGALFORGE"] = function(msg)
     local ownedCount = owned and type(owned.items) == "table" and #owned.items or 0
     local prices, priceCount, ownedMap = buildMaps()
     local essenceOwned = ownedMap and ownedMap[11175] or 0
-    local essenceCount = (GetItemCount and GetItemCount(11175, true)) or 0
+    local essenceCount = (type(GetItemCountCompat) == "function" and GetItemCountCompat(11175, true)) or 0
     local selectedId = FrugalForgeDB.settings.selectedProfessionId
     local selectedProf = selectedId and getProfessionById(selectedId) or nil
     local debugLines = {

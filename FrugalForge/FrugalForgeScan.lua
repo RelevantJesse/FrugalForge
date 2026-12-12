@@ -215,7 +215,8 @@ local ENCHANT_SHARD_IDS = {
 }
 local function IsScanQualityAllowed(itemId)
   if ENCHANT_SHARD_IDS[itemId] then return true end
-  local _, _, quality = GetItemInfo(itemId)
+  if type(GetItemInfoCompat) ~= "function" then return true end
+  local _, _, quality = GetItemInfoCompat(itemId)
   if quality == nil then return true end
   return quality <= QUALITY_UNCOMMON
 end
@@ -329,14 +330,15 @@ local function CanQuery()
 end
 
 local function EnsureItemName(itemId)
-  local name = GetItemInfo(itemId)
+  if type(GetItemInfoCompat) ~= "function" then return nil end
+  local name = GetItemInfoCompat(itemId)
   if name then return name end
   if GameTooltip then
     GameTooltip:SetOwner(UIParent, "ANCHOR_NONE")
     GameTooltip:SetHyperlink("item:" .. itemId)
     GameTooltip:Hide()
   end
-  return GetItemInfo(itemId)
+  return GetItemInfoCompat(itemId)
 end
 
 local function SetBrowseExactMatch(enabled)
