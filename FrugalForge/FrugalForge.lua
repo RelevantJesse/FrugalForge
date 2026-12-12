@@ -140,7 +140,16 @@ local function ensureDb()
     minimapAngle = 45,
     minimapHidden = false,
     includeNonTrainerRecipes = true,
+    trainerAndKnownOnly = false,
+    autoLive = true,
   }
+  if FrugalForgeDB.settings.autoLive == nil then
+    FrugalForgeDB.settings.autoLive = true
+  end
+  if FrugalForgeDB.settings.trainerAndKnownOnly == nil then
+    FrugalForgeDB.settings.trainerAndKnownOnly = false
+  end
+  FrugalForgeDB.knownRecipes = FrugalForgeDB.knownRecipes or {}
   FrugalForgeDB.lastPlan = FrugalForgeDB.lastPlan or nil
 
   if type(FrugalForgeDB.targets) == "table" and type(FrugalForgeDB.targets.reagentIds) == "table" then
@@ -269,7 +278,81 @@ local applyTargetsSafe
 local debugLog
 local showTextFrame
 local applyFontSize
+local updateActionButtons
+local runLivePipeline
+local requestLiveRefresh
+local generatePlan
 local optionsPanel = nil
+
+local GetItemIconCompat = (C_Item and C_Item.GetItemIconByID) or GetItemIcon
+local GetItemInfoCompat = (C_Item and C_Item.GetItemInfo) or GetItemInfo
+
+local function getCharKey()
+  local name = (type(UnitName) == "function" and UnitName("player")) or "Player"
+  local realm = (type(GetRealmName) == "function" and GetRealmName()) or ""
+  return tostring(name) .. "-" .. tostring(realm)
+end
+
+local function scanKnownTradeSkillRecipes()
+  ensureDb()
+  local key = getCharKey()
+  FrugalForgeDB.knownRecipes[key] = FrugalForgeDB.knownRecipes[key] or {}
+  local store = FrugalForgeDB.knownRecipes[key]
+  local added = 0
+
+  if C_TradeSkillUI and type(C_TradeSkillUI.GetAllRecipeIDs) == "function" and type(C_TradeSkillUI.GetRecipeInfo) == "function" then
+    local okIds, ids = pcall(C_TradeSkillUI.GetAllRecipeIDs)
+    if okIds and type(ids) == "table" then
+      for _, recipeID in ipairs(ids) do
+        local okInfo, info = pcall(C_TradeSkillUI.GetRecipeInfo, recipeID)
+        if okInfo and type(info) == "table" and info.learned == true and type(info.name) == "string" and info.name ~= "" then
+          local norm = string.lower(info.name)
+          if not store[norm] then
+            store[norm] = true
+            added = added + 1
+          end
+        end
+      end
+    end
+  end
+
+  if type(GetNumTradeSkills) == "function" and type(GetTradeSkillInfo) == "function" then
+    local okNum, num = pcall(GetNumTradeSkills)
+    if okNum and type(num) == "number" and num > 0 then
+      for i = 1, num do
+        local okSkill, skillName, skillType = pcall(GetTradeSkillInfo, i)
+        if okSkill and type(skillName) == "string" and skillName ~= "" and skillType ~= "header" and skillType ~= "subheader" then
+          local norm = string.lower(skillName)
+          if not store[norm] then
+            store[norm] = true
+            added = added + 1
+          end
+        end
+      end
+    end
+  end
+
+  return added
+end
+
+local function isRecipeNameKnown(name)
+  if type(name) ~= "string" or name == "" then return false end
+  local key = getCharKey()
+  local store = FrugalForgeDB and FrugalForgeDB.knownRecipes and FrugalForgeDB.knownRecipes[key]
+  if type(store) == "table" and store[string.lower(name)] == true then
+    return true
+  end
+  if type(GetSpellInfo) == "function" then
+    local _, _, _, _, _, _, spellId = GetSpellInfo(name)
+    if spellId and type(IsSpellKnown) == "function" and IsSpellKnown(spellId) then
+      return true
+    end
+    if spellId and type(IsPlayerSpell) == "function" and IsPlayerSpell(spellId) then
+      return true
+    end
+  end
+  return false
+end
 
 local function updateScanStatus()
   if not ui.scanValue then return end
@@ -890,11 +973,263 @@ local function updateUi()
       end
       renderStepList()
     end
-    if ui.shoppingBox and ui.shoppingBox.AddMessage then
-      ui.shoppingBox:Clear()
-      for line in string.gmatch(plan.shoppingText or "", "[^\r\n]+") do
-        ui.shoppingBox:AddMessage(line)
+    if ui.shoppingContent then
+      local function renderShoppingList()
+        local items = plan.shoppingItems or {}
+        ui.shoppingRows = ui.shoppingRows or {}
+        local fontFile, _, fontFlags = GameFontHighlightSmall:GetFont()
+        local fontSize = tonumber(FrugalForgeDB.settings.fontSize) or 12
+        if fontSize < 8 then fontSize = 8 end
+        if fontSize > 18 then fontSize = 18 end
+        local rowH = math.max(22, fontSize + 10)
+        local y = -2
+
+        if #items == 0 then
+          local row = ui.shoppingRows[1]
+          if not row then
+            row = CreateFrame("Button", nil, ui.shoppingContent)
+            row.bg = row:CreateTexture(nil, "BACKGROUND")
+            row.bg:SetAllPoints()
+            row.icon = row:CreateTexture(nil, "ARTWORK")
+            row.icon:SetSize(18, 18)
+            row.icon:SetPoint("LEFT", 4, 0)
+            row.nameText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            row.nameText:SetPoint("LEFT", 26, 0)
+            row.nameText:SetJustifyH("LEFT")
+            row.badgeText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            row.badgeText:SetPoint("LEFT", 275, 0)
+            row.badgeText:SetWidth(70)
+            row.badgeText:SetJustifyH("CENTER")
+            row.qtyText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            row.qtyText:SetPoint("LEFT", 350, 0)
+            row.qtyText:SetWidth(210)
+            row.qtyText:SetJustifyH("LEFT")
+            row.costText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            row.costText:SetPoint("RIGHT", -6, 0)
+            row.costText:SetWidth(115)
+            row.costText:SetJustifyH("RIGHT")
+            ui.shoppingRows[1] = row
+          end
+          row:ClearAllPoints()
+          row:SetPoint("TOPLEFT", 2, y)
+          row:SetPoint("TOPRIGHT", -2, y)
+          row:SetHeight(rowH)
+          row.bg:SetColorTexture(0, 0, 0, 0)
+          row.icon:Hide()
+          row.nameText:SetFont(fontFile, fontSize, fontFlags)
+          row.nameText:SetText("|cff4ade80All materials ready — nothing left to buy!|r")
+          row.badgeText:SetText("")
+          row.qtyText:SetText("")
+          row.costText:SetText("")
+          row:SetScript("OnEnter", nil)
+          row:SetScript("OnLeave", nil)
+          row:SetScript("OnClick", nil)
+          row:Show()
+          for i = 2, #ui.shoppingRows do
+            ui.shoppingRows[i]:Hide()
+          end
+          ui.shoppingContent:SetHeight(rowH + 8)
+          return
+        end
+
+        for i, item in ipairs(items) do
+          local row = ui.shoppingRows[i]
+          if not row then
+            row = CreateFrame("Button", nil, ui.shoppingContent)
+            row:RegisterForClicks("LeftButtonUp")
+            row.bg = row:CreateTexture(nil, "BACKGROUND")
+            row.bg:SetAllPoints()
+            row:SetHighlightTexture("Interface\\QuestFrame\\UI-QuestTitleHighlight", "ADD")
+            row.icon = row:CreateTexture(nil, "ARTWORK")
+            row.icon:SetSize(18, 18)
+            row.icon:SetPoint("LEFT", 4, 0)
+            row.nameText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            row.nameText:SetPoint("LEFT", 26, 0)
+            row.nameText:SetWidth(244)
+            row.nameText:SetWordWrap(false)
+            row.nameText:SetJustifyH("LEFT")
+            row.badgeText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            row.badgeText:SetPoint("LEFT", 275, 0)
+            row.badgeText:SetWidth(70)
+            row.badgeText:SetJustifyH("CENTER")
+            row.qtyText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            row.qtyText:SetPoint("LEFT", 350, 0)
+            row.qtyText:SetWidth(210)
+            row.qtyText:SetWordWrap(false)
+            row.qtyText:SetJustifyH("LEFT")
+            row.costText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            row.costText:SetPoint("RIGHT", -6, 0)
+            row.costText:SetWidth(115)
+            row.costText:SetJustifyH("RIGHT")
+            ui.shoppingRows[i] = row
+          end
+
+          row:ClearAllPoints()
+          row:SetPoint("TOPLEFT", 2, y)
+          row:SetPoint("TOPRIGHT", -2, y)
+          row:SetHeight(rowH)
+
+          local isReady = (tonumber(item.needToBuy) or 0) <= 0
+          if isReady then
+            row.bg:SetColorTexture(0.08, 0.22, 0.12, 0.25)
+          elseif i % 2 == 0 then
+            row.bg:SetColorTexture(1, 1, 1, 0.04)
+          else
+            row.bg:SetColorTexture(0, 0, 0, 0)
+          end
+
+          local tex = nil
+          if item.itemId then
+            if type(GetItemIconCompat) == "function" then
+              tex = GetItemIconCompat(item.itemId)
+            end
+            if not tex and type(GetItemInfoCompat) == "function" then
+              tex = select(10, GetItemInfoCompat(item.itemId))
+            end
+          end
+          row.icon:SetTexture(tex or "Interface\\Icons\\INV_Misc_QuestionMark")
+          row.icon:SetDesaturated(isReady)
+          row.icon:Show()
+
+          local displayName = item.name or (item.itemId and getItemName(item.itemId)) or "Unknown"
+          if item.itemId and type(GetItemInfoCompat) == "function" then
+            local liveName, _, quality = GetItemInfoCompat(item.itemId)
+            if liveName and liveName ~= "" then displayName = liveName end
+            if not isReady and quality and ITEM_QUALITY_COLORS and ITEM_QUALITY_COLORS[quality] then
+              displayName = ITEM_QUALITY_COLORS[quality].hex .. displayName .. "|r"
+            end
+          end
+          if isReady then
+            displayName = "|cff86efac" .. tostring(displayName):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "") .. "|r"
+          end
+
+          row.nameText:SetFont(fontFile, fontSize, fontFlags)
+          row.nameText:SetText(displayName)
+
+          local badge
+          if isReady then
+            badge = "|cff4ade80Ready|r"
+          elseif item.isRecipe then
+            badge = item.recipeVendorPrice and "|cfffbbf24V-Recipe|r" or "|cfff472b6Recipe|r"
+          elseif item.isVendor then
+            badge = "|cfffbbf24Vendor|r"
+          else
+            badge = "|cff38bdf8AH|r"
+          end
+          row.badgeText:SetFont(fontFile, math.max(9, fontSize - 1), fontFlags)
+          row.badgeText:SetText(badge)
+
+          local qtyLine
+          local fmtNum = function(n)
+            if item.isEssenceCombined then return string.format("%.1f", n or 0) end
+            return tostring(math.floor((n or 0) + 0.5))
+          end
+          if isReady then
+            qtyLine = string.format("|cff4ade80OK (%s / %s)|r", fmtNum(item.ownedTotal), fmtNum(item.totalNeed))
+          else
+            local craftSuffix = (item.craftQty and item.craftQty > 0) and (" |cffc4b5fd(craft " .. fmtNum(item.craftQty) .. ")|r") or ""
+            qtyLine = string.format("Have %s/%s  |cfffef08aBuy %s|r%s",
+              fmtNum(item.ownedTotal), fmtNum(item.totalNeed), fmtNum(item.needToBuy), craftSuffix)
+          end
+          row.qtyText:SetFont(fontFile, fontSize, fontFlags)
+          row.qtyText:SetText(qtyLine)
+
+          local costStr
+          if isReady then
+            costStr = "|cff86efac0c|r"
+          elseif item.totalCost then
+            costStr = copperToText(math.floor(item.totalCost + 0.5))
+          else
+            costStr = "|cfff87171missing|r"
+          end
+          row.costText:SetFont(fontFile, fontSize, fontFlags)
+          row.costText:SetText(costStr)
+
+          row:SetScript("OnEnter", function(self)
+            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+            if item.itemId then
+              if GameTooltip.SetItemByID then
+                GameTooltip:SetItemByID(item.itemId)
+              else
+                GameTooltip:SetHyperlink("item:" .. tostring(item.itemId))
+              end
+            else
+              GameTooltip:AddLine(item.name or "Item", 1, 0.82, 0)
+            end
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine("FrugalForge Breakdown", 0.49, 0.83, 0.99)
+            local sourceStr = item.isVendor and "Vendor" or (item.isRecipe and "Recipe (AH/Drop)" or "Auction House")
+            local unitStr = item.unitPrice and copperToText(math.floor(item.unitPrice + 0.5)) or "missing price"
+            GameTooltip:AddDoubleLine("Source / Unit:", sourceStr .. " @ " .. unitStr, 0.8, 0.8, 0.8, 1, 1, 1)
+            GameTooltip:AddDoubleLine("Total Needed:", fmtNum(item.totalNeed), 0.8, 0.8, 0.8, 1, 1, 1)
+            GameTooltip:AddDoubleLine("Total Owned:", fmtNum(item.ownedTotal), 0.8, 0.8, 0.8, 0.4, 1, 0.6)
+            if not isReady then
+              GameTooltip:AddDoubleLine("Still To Buy:", fmtNum(item.needToBuy), 0.8, 0.8, 0.8, 1, 0.9, 0.3)
+            end
+
+            local charMap = item.byChar
+            if (not charMap or next(charMap) == nil) and item.itemId and FrugalScanDB and type(FrugalScanDB.lastOwnedByCharacter) == "table" then
+              charMap = FrugalScanDB.lastOwnedByCharacter[item.itemId]
+            end
+            if type(charMap) == "table" and next(charMap) ~= nil then
+              GameTooltip:AddLine("Owned by character:", 0.7, 0.85, 1)
+              local names = {}
+              for chName in pairs(charMap) do table.insert(names, chName) end
+              table.sort(names)
+              for _, chName in ipairs(names) do
+                local q = charMap[chName]
+                if q and q > 0 then
+                  GameTooltip:AddDoubleLine("  " .. tostring(chName), tostring(q), 0.9, 0.9, 0.9, 0.6, 1, 0.6)
+                end
+              end
+            end
+
+            local actions = _G.FrugalForgeActions
+            if not isReady and not item.isVendor and actions and actions.IsAtAuctionHouse() and actions.IsAuctionatorSearchReady() then
+              GameTooltip:AddLine("Left-click: Search in Auctionator", 0.3, 0.9, 1)
+            elseif not isReady and item.isVendor and actions and actions.IsAtMerchant() then
+              GameTooltip:AddLine("Left-click: Buy matched vendor mats", 0.3, 1, 0.5)
+            end
+            if item.itemId then
+              GameTooltip:AddLine("Shift-click: Link item in chat", 0.6, 0.6, 0.6)
+            end
+            GameTooltip:Show()
+          end)
+
+          row:SetScript("OnLeave", function()
+            GameTooltip:Hide()
+          end)
+
+          row:SetScript("OnClick", function()
+            if IsShiftKeyDown and IsShiftKeyDown() and item.itemId then
+              local link = type(GetItemInfoCompat) == "function" and select(2, GetItemInfoCompat(item.itemId))
+              if link and ChatEdit_InsertLink then
+                ChatEdit_InsertLink(link)
+              end
+              return
+            end
+            local actions = _G.FrugalForgeActions
+            if not actions then return end
+            if item.isVendor and actions.IsAtMerchant() then
+              actions.BuyVendorMats()
+            elseif (not item.isVendor) and actions.IsAtAuctionHouse() and actions.IsAuctionatorSearchReady() then
+              local searchName = (item.itemId and type(GetItemInfoCompat) == "function" and GetItemInfoCompat(item.itemId)) or item.name
+              if searchName and searchName ~= "" then
+                actions.SearchAuctionHouse(searchName, item.needToBuy)
+              end
+            end
+          end)
+
+          row:Show()
+          y = y - rowH
+        end
+
+        for i = #items + 1, #ui.shoppingRows do
+          ui.shoppingRows[i]:Hide()
+        end
+        ui.shoppingContent:SetHeight(-y + 8)
       end
+      renderShoppingList()
     end
     if plan.summaryText then
       local lines = {}
@@ -924,8 +1259,10 @@ local function updateUi()
       for _, row in ipairs(ui.stepRows) do row:Hide() end
       ui.stepsContent:SetHeight(0)
     end
-    if ui.shoppingBox and ui.shoppingBox.Clear then
-      ui.shoppingBox:Clear()
+    if ui.shoppingContent then
+      ui.shoppingRows = ui.shoppingRows or {}
+      for _, row in ipairs(ui.shoppingRows) do row:Hide() end
+      ui.shoppingContent:SetHeight(0)
     end
     if FrugalForgeDB.settings.debug == true then
       ui.summaryBox:SetText("Debug enabled. Click Generate Plan to populate debug output.")
@@ -938,6 +1275,9 @@ local function updateUi()
   end
 
   updateScanStatus()
+  if type(updateActionButtons) == "function" then
+    updateActionButtons()
+  end
 end
 
 local function buildMaps()
@@ -1055,20 +1395,48 @@ local function buildMaps()
 
   local ownedByChar = {}
   if not (FrugalForgeDB.settings and FrugalForgeDB.settings.currentCharOnlySelection) then
-  if owned and type(owned.characters) == "table" then
-    for _, c in ipairs(owned.characters) do
-      if type(c) == "table" and c.name and type(c.items) == "table" then
-        for _, it in ipairs(c.items) do
-          local itemId = tonumber(it.itemId)
-          if itemId and it.qty and it.qty > 0 then
-            local charMap = ownedByChar[itemId] or {}
-            charMap[c.name] = (charMap[c.name] or 0) + it.qty
-            ownedByChar[itemId] = charMap
+    if owned and type(owned.characters) == "table" then
+      for _, c in ipairs(owned.characters) do
+        if type(c) == "table" and c.name and type(c.items) == "table" then
+          for _, it in ipairs(c.items) do
+            local itemId = tonumber(it.itemId)
+            if itemId and it.qty and it.qty > 0 then
+              local charMap = ownedByChar[itemId] or {}
+              charMap[c.name] = (charMap[c.name] or 0) + it.qty
+              ownedByChar[itemId] = charMap
+            end
+          end
+        end
+      end
+    elseif FrugalScanDB and type(FrugalScanDB.lastOwnedByCharacter) == "table" then
+      for itemId, chars in pairs(FrugalScanDB.lastOwnedByCharacter) do
+        if type(chars) == "table" then
+          local copy = {}
+          for chName, qty in pairs(chars) do
+            if qty and qty > 0 then copy[chName] = qty end
+          end
+          if next(copy) ~= nil then
+            ownedByChar[itemId] = copy
           end
         end
       end
     end
   end
+  if GetItemCount then
+    local selfName = (type(UnitName) == "function" and UnitName("player")) or "Current"
+    for itemId, totalQty in pairs(ownedMap) do
+      if totalQty and totalQty > 0 then
+        local liveSelf = GetItemCount(itemId, true) or 0
+        if liveSelf > 0 then
+          ownedByChar[itemId] = ownedByChar[itemId] or {}
+          if FrugalForgeDB.settings and FrugalForgeDB.settings.currentCharOnlySelection then
+            ownedByChar[itemId] = { [selfName] = liveSelf }
+          elseif (ownedByChar[itemId][selfName] or 0) < liveSelf then
+            ownedByChar[itemId][selfName] = liveSelf
+          end
+        end
+      end
+    end
   end
 
   debugLog("snapshot prices=" .. tostring(priceCount) .. ", owned items=" .. tostring(ownedCount))
@@ -1089,7 +1457,7 @@ local function copperToText(c)
   end
 end
 
-local function generatePlan()
+generatePlan = function()
   ensureDb()
   local prices, priceCount, ownedMap, ownedCount, ownedByChar, snap, owned = buildMaps()
 
@@ -1230,16 +1598,7 @@ local function generatePlan()
     local recipe = info and info.recipe
     local name = (recipe and recipe.name) or (info and info.name)
     if not name then return false end
-    if type(GetSpellInfo) == "function" then
-      local _, _, _, _, _, _, spellId = GetSpellInfo(name)
-      if spellId and type(IsSpellKnown) == "function" and IsSpellKnown(spellId) then
-        return true
-      end
-      if spellId and type(IsPlayerSpell) == "function" and IsPlayerSpell(spellId) then
-        return true
-      end
-    end
-    return false
+    return isRecipeNameKnown(name)
   end
 
   local function formatQty(q)
@@ -1976,6 +2335,7 @@ local function generatePlan()
     return recipeCost / remainingSkills
   end
 
+  local trainerAndKnownOnly = (FrugalForgeDB.settings and FrugalForgeDB.settings.trainerAndKnownOnly == true)
   local chosenBySkill = {}
   for skill = currentSkill, targetSkill - 1 do
     local best = nil
@@ -1986,7 +2346,11 @@ local function generatePlan()
     for _, info in ipairs(recipeInfos) do
       local recipeId = info.recipeId or (info.recipe and info.recipe.recipeId)
       if skill >= info.minSkill and skill < info.grayAt then
-        if info.missingPriceCount and info.missingPriceCount > 0 then
+        if trainerAndKnownOnly and info.requiresRecipe and not isRecipeKnown(info) then
+          if trackedSkillState and isTrackedRecipeId(recipeId) then
+            trackedSkillState[recipeId] = "filtered: trainer/known only"
+          end
+        elseif info.missingPriceCount and info.missingPriceCount > 0 then
           if trackedSkillState and isTrackedRecipeId(recipeId) then
             trackedSkillState[recipeId] = string.format("blocked: missingPriceCount=%d", info.missingPriceCount or 0)
           end
@@ -2261,7 +2625,16 @@ local function generatePlan()
     if rangeMissing > 0 then
       costText = costText .. " (missing prices)"
     end
-    local recipeTag = r.info.requiresRecipe and " (recipe required)" or ""
+    local recipeTag
+    if not r.info.requiresRecipe then
+      recipeTag = " |cff93c5fd[Trainer]|r"
+    elseif isRecipeKnown(r.info) then
+      recipeTag = " |cff4ade80[Known]|r"
+    elseif r.info.recipeVendorPrice then
+      recipeTag = " |cfffbbf24[Vendor Recipe]|r"
+    else
+      recipeTag = " |cfff87171[AH/Drop Recipe]|r"
+    end
     table.insert(stepEntries, { startSkill = displayStart, endSkill = displayEnd, text = string.format("(%s%d) %s%s%s: cost %s",
       craftPrefix,
       craftCount,
@@ -2528,6 +2901,7 @@ local function generatePlan()
   end)
 
   local recomputedTotalCost = 0
+  local shoppingItems = {}
   for _, row in ipairs(shoppingList) do
     local itemId = row.itemId
     local entry = row.entry
@@ -2607,6 +2981,32 @@ local function generatePlan()
       table.insert(shoppingLines, line)
     end
 
+    local charCopy = nil
+    if not entry.isEssenceCombined and type(ownedByChar[itemId]) == "table" then
+      charCopy = {}
+      for chName, q in pairs(ownedByChar[itemId]) do
+        charCopy[chName] = q
+      end
+    end
+    table.insert(shoppingItems, {
+      itemId = itemId,
+      name = getItemName(itemId),
+      totalNeed = totalNeed,
+      ownedTotal = ownedLive,
+      liveOwnedAtPlan = getLiveOwned(itemId),
+      needToBuy = buy,
+      craftQty = craft,
+      unitPrice = entry.price,
+      totalCost = entry.price and (entry.price * buy) or nil,
+      isVendor = entry.isVendor == true,
+      isRecipe = false,
+      isEssenceCombined = entry.isEssenceCombined == true,
+      lesserId = entry.lesserId,
+      greaterId = entry.greaterId,
+      showUnit = entry.showUnit,
+      byChar = charCopy,
+    })
+
     if entry.price then
       recomputedTotalCost = recomputedTotalCost + (entry.price * buy)
     end
@@ -2626,15 +3026,35 @@ local function generatePlan()
         recipePriceText = " vendor " .. copperToText(info.recipeVendorPrice)
       end
       local recipeItemText = info.name or info.recipeId or "recipe"
+      local plainRecipeName = "Recipe: " .. tostring(info.name or info.recipeId or "recipe")
       if info.recipeItemId then
         local linked = itemLinkOrName(info.recipeItemId)
         if linked == ("item " .. tostring(info.recipeItemId)) then
           recipeItemText = string.format("Pattern: %s (%d)", info.name or info.recipeId or "recipe", info.recipeItemId)
         else
           recipeItemText = linked
+          local liveName = type(GetItemInfoCompat) == "function" and GetItemInfoCompat(info.recipeItemId)
+          if liveName and liveName ~= "" then plainRecipeName = liveName end
         end
       end
       table.insert(shoppingLines, string.format("  - Recipe: %s (not trainer learned;%s)", recipeItemText, recipePriceText ~= "" and recipePriceText or " vendor/AH/quest"))
+      local rPrice = info.recipeVendorPrice or (info.recipeItemId and prices[info.recipeItemId]) or nil
+      local rOwned = info.recipeItemId and getOwnedCount(info.recipeItemId, "shopping") or 0
+      local rBuy = rOwned >= 1 and 0 or 1
+      table.insert(shoppingItems, {
+        itemId = info.recipeItemId,
+        name = plainRecipeName,
+        totalNeed = 1,
+        ownedTotal = rOwned,
+        liveOwnedAtPlan = info.recipeItemId and getLiveOwned(info.recipeItemId) or 0,
+        needToBuy = rBuy,
+        craftQty = 0,
+        unitPrice = rPrice,
+        totalCost = rPrice and (rPrice * rBuy) or nil,
+        isVendor = info.recipeVendorPrice ~= nil,
+        isRecipe = true,
+        recipeVendorPrice = info.recipeVendorPrice,
+      })
       if info.recipeVendorPrice then
         recomputedTotalCost = recomputedTotalCost + info.recipeVendorPrice
       elseif info.recipeItemId and shouldTrackMissingPrice(info.recipeItemId) then
@@ -2642,6 +3062,19 @@ local function generatePlan()
       end
     end
   end
+  table.sort(shoppingItems, function(a, b)
+    local aReady = (tonumber(a.needToBuy) or 0) <= 0
+    local bReady = (tonumber(b.needToBuy) or 0) <= 0
+    if aReady ~= bReady then return not aReady end
+    local function rankOf(x)
+      if x.isRecipe then return 1 end
+      if x.isVendor then return 2 end
+      return 3
+    end
+    local ra, rb = rankOf(a), rankOf(b)
+    if ra ~= rb then return ra < rb end
+    return tostring(a.name or "") < tostring(b.name or "")
+  end)
   for _ in pairs(missingPriceItems) do missingCount = missingCount + 1 end
 
   local summaryLines = {}
@@ -2709,6 +3142,7 @@ local function generatePlan()
   FrugalForgeDB.lastPlan = {
     generatedAt = ts(),
     generatedAtEpochUtc = time(),
+    professionName = targetProfessionName,
     snapshotTimestampUtc = snap and snap.snapshotTimestampUtc or nil,
     ownedTimestampUtc = owned and owned.snapshotTimestampUtc or nil,
     totalCostCopper = totalCost,
@@ -2719,6 +3153,7 @@ local function generatePlan()
     staleWarning = staleWarn,
     stepsText = table.concat(stepLines, "\n"),
     steps = mergedSteps,
+    shoppingItems = shoppingItems,
     shoppingText = table.concat(shoppingLines, "\n"),
     summaryText = table.concat(summaryLines, "\n"),
     missingPriceItemIds = (function()
@@ -2731,13 +3166,190 @@ local function generatePlan()
 
   -- keep quiet; no chat spam on plan updates
   updateUi()
+  if _G.FrugalForgeActions and type(_G.FrugalForgeActions.UpdateMerchantButton) == "function" then
+    pcall(_G.FrugalForgeActions.UpdateMerchantButton)
+  end
 end
+
+local function detectDefaultProfessionId()
+  for _, p in ipairs(getProfessionList()) do
+    if p and p.name and hasProfession(p.name) then
+      return p.professionId, p.name
+    end
+  end
+  return nil, nil
+end
+
+local function buildTargetsSilent(profId, targetSkill)
+  if not profId then return false end
+  local built, err = buildTargetsForProfession(profId, targetSkill)
+  if not built then
+    debugLog("buildTargetsSilent failed: " .. tostring(err))
+    return false
+  end
+  FrugalForgeDB.targets = {
+    professionId = built.profession.professionId,
+    professionName = built.profession.name,
+    targets = built.targets,
+    reagentIds = built.reagentIds,
+  }
+  FrugalForgeDB.targetsBuiltAt = ts()
+  FrugalForgeDB.targetsBuiltAtEpoch = time()
+  FrugalScan_OwnedItemIds = built.reagentIds
+  local prices = buildPriceMap()
+  local scanTargets = buildScanTargets(built, prices)
+  FrugalForgeDB.scanTargets = {
+    professionId = scanTargets.profession.professionId,
+    professionName = scanTargets.profession.name,
+    targets = scanTargets.targets,
+    reagentIds = scanTargets.reagentIds,
+  }
+  applyTargetsSafe(scanTargets)
+  return true, built
+end
+
+runLivePipeline = function(opts)
+  ensureDb()
+  opts = opts or {}
+
+  local selected = FrugalForgeDB.settings.selectedProfessionId
+  if not selected then
+    local autoId, autoName = detectDefaultProfessionId()
+    if autoId then
+      selected = autoId
+      FrugalForgeDB.settings.selectedProfessionId = selected
+      if ui.profDrop and autoName then
+        UIDropDownMenu_SetText(ui.profDrop, autoName)
+      end
+    end
+  end
+  if not selected then
+    updateUi()
+    return
+  end
+
+  local build = select(4, GetBuildInfo())
+  local defaultCap = (type(build) == "number" and build >= 16000 and build < 20000) and 300 or 375
+  local targetSkill = tonumber(ui.deltaBox and ui.deltaBox:GetText() or "") or FrugalForgeDB.settings.targetSkill or defaultCap
+  if targetSkill < 1 then targetSkill = defaultCap end
+  FrugalForgeDB.settings.targetSkill = targetSkill
+
+  local existingTargets = FrugalForgeDB.targets
+  local needRebuild = opts.forceTargets == true
+    or type(existingTargets) ~= "table"
+    or existingTargets.professionId ~= selected
+    or type(existingTargets.targets) ~= "table"
+    or #existingTargets.targets == 0
+
+  if needRebuild then
+    buildTargetsSilent(selected, targetSkill)
+  end
+
+  local scanApi = _G.FrugalScanAPI
+  if type(scanApi) == "table" then
+    -- 1. Pull latest Auctionator prices silently if Auctionator is ready
+    if type(scanApi.IsAuctionatorReady) == "function" and scanApi.IsAuctionatorReady()
+      and type(scanApi.ImportAuctionatorPricesSilent) == "function" then
+      local ids = FrugalForgeDB.targets and FrugalForgeDB.targets.reagentIds or nil
+      pcall(scanApi.ImportAuctionatorPricesSilent, ids)
+    end
+    -- 2. Refresh owned mats silently (Syndicator -> BagBrother -> live bags), including recipe outputs
+    if type(scanApi.ImportOwnedSilent) == "function" then
+      local wantedOwned = {}
+      local t = FrugalForgeDB.targets
+      if type(t) == "table" then
+        for _, id in ipairs(t.reagentIds or {}) do
+          wantedOwned[id] = true
+        end
+        for _, r in ipairs(t.targets or {}) do
+          if type(r) == "table" then
+            local outId = tonumber(r.createsItemId or r.createsItem or r.createsId)
+            if outId then wantedOwned[outId] = true end
+            local recItemId = tonumber(r.recipeItemId or r.recipeItem or r.recipeItemID)
+            if recItemId then wantedOwned[recItemId] = true end
+            for _, reg in ipairs(r.reagentsWithQty or r.reagents or {}) do
+              local rid = tonumber((type(reg) == "table" and (reg.itemId or reg.id or reg[1])) or reg)
+              if rid then wantedOwned[rid] = true end
+            end
+          end
+        end
+      end
+      pcall(scanApi.ImportOwnedSilent, wantedOwned)
+    end
+  end
+
+  generatePlan()
+end
+
+local liveRefreshToken = 0
+requestLiveRefresh = function(delay, forceTargets)
+  ensureDb()
+  if FrugalForgeDB.settings.autoLive == false then return end
+  local shown = ui.frame and ui.frame:IsShown()
+  local atMerchant = _G.FrugalForgeActions and _G.FrugalForgeActions.IsAtMerchant and _G.FrugalForgeActions.IsAtMerchant()
+  if (not shown) and (not atMerchant) then return end
+
+  liveRefreshToken = liveRefreshToken + 1
+  local token = liveRefreshToken
+  local wait = tonumber(delay) or 0.4
+  local function fire()
+    if token ~= liveRefreshToken then return end
+    local stillShown = ui.frame and ui.frame:IsShown()
+    local stillMerchant = _G.FrugalForgeActions and _G.FrugalForgeActions.IsAtMerchant and _G.FrugalForgeActions.IsAtMerchant()
+    if stillShown or stillMerchant then
+      runLivePipeline({ forceTargets = forceTargets == true })
+    end
+  end
+  if C_Timer and C_Timer.After then
+    C_Timer.After(wait, fire)
+  else
+    fire()
+  end
+end
+_G.FrugalForge_RequestLiveRefresh = requestLiveRefresh
+
+updateActionButtons = function()
+  local actions = _G.FrugalForgeActions
+  if ui.sendAucBtn then
+    local ahItems = actions and actions.GetRemainingAhItems and actions.GetRemainingAhItems() or {}
+    local aucReady = actions and actions.IsAuctionatorShoppingReady and actions.IsAuctionatorShoppingReady()
+    if aucReady and #ahItems > 0 then
+      ui.sendAucBtn:Enable()
+      ui.sendAucBtn:SetText(string.format("Send to Auctionator (%d)", #ahItems))
+    else
+      ui.sendAucBtn:Disable()
+      ui.sendAucBtn:SetText("Send to Auctionator")
+    end
+  end
+  if ui.searchAhBtn then
+    local ahItems = actions and actions.GetRemainingAhItems and actions.GetRemainingAhItems() or {}
+    local canSearch = actions and actions.IsAtAuctionHouse and actions.IsAtAuctionHouse()
+      and actions.IsAuctionatorSearchReady and actions.IsAuctionatorSearchReady()
+    if canSearch and #ahItems > 0 then
+      ui.searchAhBtn:Enable()
+    else
+      ui.searchAhBtn:Disable()
+    end
+  end
+  if ui.buyVendorBtn then
+    local res = actions and actions.GetMerchantMatches and actions.GetMerchantMatches() or { matches = {} }
+    local count = #(res.matches or {})
+    if count > 0 then
+      ui.buyVendorBtn:Enable()
+      ui.buyVendorBtn:SetText(string.format("Buy Vendor Mats (%d)", count))
+    else
+      ui.buyVendorBtn:Disable()
+      ui.buyVendorBtn:SetText("Buy Vendor Mats")
+    end
+  end
+end
+_G.FrugalForge_UpdateActionButtons = updateActionButtons
 
 local function createUi()
   if ui.frame then return end
 
   local f = CreateFrame("Frame", "FrugalForgeFrame", UIParent, "BasicFrameTemplateWithInset")
-  f:SetSize(740, 720)
+  f:SetSize(760, 750)
   f:SetPoint("CENTER")
   f:Hide()
   f:SetMovable(true)
@@ -2783,7 +3395,7 @@ local function createUi()
   version = readVersion() or "?"
   f.title:SetText("FrugalForge v" .. tostring(version))
 
-  local y = -32
+  local y = -30
   local labels = {
     { "snapshotLabel", "Snapshot", "snapshotValue" },
     { "ownedLabel", "Owned", "ownedValue" },
@@ -2798,61 +3410,75 @@ local function createUi()
     ui[lblName]:SetText(lblText .. ":")
 
     ui[valName] = f:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-    ui[valName]:SetPoint("TOPLEFT", 140, y)
+    ui[valName]:SetPoint("TOPLEFT", 104, y)
     ui[valName]:SetText("...")
 
-    y = y - 20
+    y = y - 18
   end
 
   ui.profLabel = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-  ui.profLabel:SetPoint("TOPLEFT", 16, y - 4)
+  ui.profLabel:SetPoint("TOPLEFT", 16, -110)
   ui.profLabel:SetText("Profession:")
 
   ui.profDrop = CreateFrame("Frame", "FrugalForgeProfessionDropDown", f, "UIDropDownMenuTemplate")
-  ui.profDrop:SetPoint("TOPLEFT", 110, y - 4)
+  ui.profDrop:SetPoint("TOPLEFT", 86, -104)
 
   ui.deltaLabel = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-  ui.deltaLabel:SetPoint("TOPLEFT", 320, y - 4)
-  ui.deltaLabel:SetText("Target")
+  ui.deltaLabel:SetPoint("TOPLEFT", 282, -110)
+  ui.deltaLabel:SetText("Target:")
 
   ui.deltaBox = CreateFrame("EditBox", nil, f, "InputBoxTemplate")
-  ui.deltaBox:SetSize(40, 20)
-  ui.deltaBox:SetPoint("TOPLEFT", 375, y - 2)
+  ui.deltaBox:SetSize(44, 20)
+  ui.deltaBox:SetPoint("TOPLEFT", 336, -108)
   ui.deltaBox:SetAutoFocus(false)
   ui.deltaBox:SetNumeric(true)
   local build = select(4, GetBuildInfo())
   local defaultCap = (type(build) == "number" and build >= 16000 and build < 20000) and 300 or 375
   ui.deltaBox:SetText(tostring(FrugalForgeDB.settings.targetSkill or defaultCap))
-
-  ui.buildTargetsBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-  ui.buildTargetsBtn:SetSize(120, 22)
-  ui.buildTargetsBtn:SetPoint("TOPLEFT", 430, y - 10)
-  ui.buildTargetsBtn:SetText("Build Targets")
-  ui.buildTargetsBtn:SetScript("OnClick", function()
-    buildTargetsFromUi()
+  local function onTargetEdited(box)
+    box:ClearFocus()
+    local val = tonumber(box:GetText() or "")
+    if val and val > 0 then
+      FrugalForgeDB.settings.targetSkill = val
+      if FrugalForgeDB.settings.autoLive ~= false then
+        runLivePipeline({ forceTargets = true })
+      end
+    end
+  end
+  ui.deltaBox:SetScript("OnEnterPressed", onTargetEdited)
+  ui.deltaBox:SetScript("OnEditFocusLost", function(box)
+    local val = tonumber(box:GetText() or "")
+    if val and val > 0 and val ~= FrugalForgeDB.settings.targetSkill then
+      FrugalForgeDB.settings.targetSkill = val
+      if FrugalForgeDB.settings.autoLive ~= false then
+        runLivePipeline({ forceTargets = true })
+      end
+    end
   end)
 
   ui.scanBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-  ui.scanBtn:SetSize(80, 22)
-  ui.scanBtn:SetPoint("TOPLEFT", 16, y - 32)
-  ui.scanBtn:SetText("Scan AH")
+  ui.scanBtn:SetSize(104, 22)
+  ui.scanBtn:SetPoint("TOPLEFT", 16, -138)
+  ui.scanBtn:SetText("Refresh Prices")
   ui.scanBtn:SetScript("OnClick", function()
     local scanTargets = FrugalForgeDB.scanTargets or FrugalForgeDB.targets
     if scanTargets and type(scanTargets.reagentIds) == "table" then
       local ids = sanitizeReagentIds(scanTargets.reagentIds)
       FrugalScan_TargetItemIds = ids
-      -- no legacy targets
     end
     if type(SlashCmdList) == "table" and SlashCmdList["FRUGALSCAN"] then
       SlashCmdList["FRUGALSCAN"]("start")
+      if FrugalForgeDB.settings.autoLive ~= false then
+        C_Timer.After(0.25, function() runLivePipeline() end)
+      end
     else
       log("Scanner not loaded.")
     end
   end)
 
   ui.scanMissingBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-  ui.scanMissingBtn:SetSize(100, 22)
-  ui.scanMissingBtn:SetPoint("LEFT", ui.scanBtn, "RIGHT", 8, 0)
+  ui.scanMissingBtn:SetSize(96, 22)
+  ui.scanMissingBtn:SetPoint("LEFT", ui.scanBtn, "RIGHT", 6, 0)
   ui.scanMissingBtn:SetText("Scan Missing")
   ui.scanMissingBtn:SetScript("OnClick", function()
     local ids = {}
@@ -2881,7 +3507,6 @@ local function createUi()
       return
     end
     FrugalScan_TargetItemIds = ids
-    -- no legacy targets
     FrugalScan_ForceTargetItemIds = true
     log("Scanning missing prices (" .. tostring(#ids) .. " items)...")
     if type(SlashCmdList) == "table" and SlashCmdList["FRUGALSCAN"] then
@@ -2892,27 +3517,41 @@ local function createUi()
   end)
 
   ui.ownedBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-  ui.ownedBtn:SetSize(80, 22)
-  ui.ownedBtn:SetPoint("LEFT", ui.scanMissingBtn, "RIGHT", 8, 0)
+  ui.ownedBtn:SetSize(68, 22)
+  ui.ownedBtn:SetPoint("LEFT", ui.scanMissingBtn, "RIGHT", 6, 0)
   ui.ownedBtn:SetText("Owned")
   ui.ownedBtn:SetScript("OnClick", function()
     if type(SlashCmdList) == "table" and SlashCmdList["FRUGALSCAN"] then
       SlashCmdList["FRUGALSCAN"]("owned")
-      updateUi()
+      generatePlan()
     else
       log("Scanner not loaded.")
     end
   end)
 
   ui.generateBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-  ui.generateBtn:SetSize(140, 22)
-  ui.generateBtn:SetPoint("LEFT", ui.ownedBtn, "RIGHT", 8, 0)
+  ui.generateBtn:SetSize(108, 22)
+  ui.generateBtn:SetPoint("LEFT", ui.ownedBtn, "RIGHT", 6, 0)
   ui.generateBtn:SetText("Generate Plan")
-  ui.generateBtn:SetScript("OnClick", generatePlan)
+  ui.generateBtn:SetScript("OnClick", function()
+    if FrugalForgeDB.settings.autoLive ~= false then
+      runLivePipeline({ forceTargets = true })
+    else
+      generatePlan()
+    end
+  end)
+
+  ui.buildTargetsBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+  ui.buildTargetsBtn:SetSize(96, 22)
+  ui.buildTargetsBtn:SetPoint("LEFT", ui.generateBtn, "RIGHT", 6, 0)
+  ui.buildTargetsBtn:SetText("Build Targets")
+  ui.buildTargetsBtn:SetScript("OnClick", function()
+    buildTargetsFromUi()
+  end)
 
   ui.copyPlanBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-  ui.copyPlanBtn:SetSize(120, 22)
-  ui.copyPlanBtn:SetPoint("LEFT", ui.generateBtn, "RIGHT", 8, 0)
+  ui.copyPlanBtn:SetSize(88, 22)
+  ui.copyPlanBtn:SetPoint("LEFT", ui.buildTargetsBtn, "RIGHT", 6, 0)
   ui.copyPlanBtn:SetText("Export Plan")
   ui.copyPlanBtn:SetScript("OnClick", function()
     local plan = FrugalForgeDB.lastPlan
@@ -2925,7 +3564,7 @@ local function createUi()
     if type(plan.steps) == "table" then
       for _, step in ipairs(plan.steps) do
         if step and step.text then
-          table.insert(text, step.text)
+          table.insert(text, tostring(step.text):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""))
           if step.breakdown then
             for _, line in ipairs(step.breakdown) do
               table.insert(text, line)
@@ -2943,9 +3582,17 @@ local function createUi()
     showTextFrame(full, "Export Plan")
   end)
 
+  ui.closeBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+  ui.closeBtn:SetSize(64, 22)
+  ui.closeBtn:SetPoint("TOPRIGHT", -16, -138)
+  ui.closeBtn:SetText("Close")
+  ui.closeBtn:SetScript("OnClick", function() f:Hide() end)
+
+  -- Right-hand filter checkboxes
   ui.ignoreOwnedCheck = CreateFrame("CheckButton", "FrugalForgeIgnoreOwnedCheck", f, "UICheckButtonTemplate")
   ui.ignoreOwnedCheck:ClearAllPoints()
-  ui.ignoreOwnedCheck:SetPoint("TOPLEFT", 500, -40)
+  ui.ignoreOwnedCheck:SetSize(22, 22)
+  ui.ignoreOwnedCheck:SetPoint("TOPLEFT", 488, -28)
   ui.ignoreOwnedCheck.text:SetText("Ignore owned mats for selection")
   ui.ignoreOwnedCheck:SetChecked(FrugalForgeDB.settings.ignoreOwnedSelection == true)
   ui.ignoreOwnedCheck:SetScript("OnClick", function(btn)
@@ -2955,7 +3602,8 @@ local function createUi()
 
   ui.currentCharOnlyCheck = CreateFrame("CheckButton", "FrugalForgeCurrentCharOnlyCheck", f, "UICheckButtonTemplate")
   ui.currentCharOnlyCheck:ClearAllPoints()
-  ui.currentCharOnlyCheck:SetPoint("TOPLEFT", ui.ignoreOwnedCheck, "BOTTOMLEFT", 0, -4)
+  ui.currentCharOnlyCheck:SetSize(22, 22)
+  ui.currentCharOnlyCheck:SetPoint("TOPLEFT", ui.ignoreOwnedCheck, "BOTTOMLEFT", 0, -2)
   ui.currentCharOnlyCheck.text:SetText("Use current character only")
   ui.currentCharOnlyCheck:SetChecked(FrugalForgeDB.settings.currentCharOnlySelection == true)
   ui.currentCharOnlyCheck:SetScript("OnClick", function(btn)
@@ -2963,29 +3611,72 @@ local function createUi()
     generatePlan()
   end)
 
-  ui.closeBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-  ui.closeBtn:SetSize(80, 24)
-  ui.closeBtn:SetPoint("TOPRIGHT", -16, y - 32)
-  ui.closeBtn:SetText("Close")
-  ui.closeBtn:SetScript("OnClick", function() f:Hide() end)
+  ui.trainerOnlyCheck = CreateFrame("CheckButton", "FrugalForgeTrainerOnlyCheck", f, "UICheckButtonTemplate")
+  ui.trainerOnlyCheck:ClearAllPoints()
+  ui.trainerOnlyCheck:SetSize(22, 22)
+  ui.trainerOnlyCheck:SetPoint("TOPLEFT", ui.currentCharOnlyCheck, "BOTTOMLEFT", 0, -2)
+  ui.trainerOnlyCheck.text:SetText("Trainer / Known recipes only")
+  ui.trainerOnlyCheck:SetChecked(FrugalForgeDB.settings.trainerAndKnownOnly == true)
+  ui.trainerOnlyCheck:SetScript("OnClick", function(btn)
+    FrugalForgeDB.settings.trainerAndKnownOnly = btn:GetChecked() and true or false
+    generatePlan()
+  end)
 
-  y = y - 68
+  ui.autoLiveCheck = CreateFrame("CheckButton", "FrugalForgeAutoLiveCheck", f, "UICheckButtonTemplate")
+  ui.autoLiveCheck:ClearAllPoints()
+  ui.autoLiveCheck:SetSize(22, 22)
+  ui.autoLiveCheck:SetPoint("TOPLEFT", ui.trainerOnlyCheck, "BOTTOMLEFT", 0, -2)
+  ui.autoLiveCheck.text:SetText("Auto-Live plan updates")
+  ui.autoLiveCheck:SetChecked(FrugalForgeDB.settings.autoLive ~= false)
+  ui.autoLiveCheck:SetScript("OnClick", function(btn)
+    FrugalForgeDB.settings.autoLive = btn:GetChecked() and true or false
+    if FrugalForgeDB.settings.autoLive then
+      runLivePipeline()
+    end
+  end)
 
+  -- Status strip + Shopping Action Bar
   ui.coverageValue = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  ui.coverageValue:SetPoint("TOPLEFT", 16, y)
+  ui.coverageValue:SetPoint("TOPLEFT", 16, -168)
   ui.coverageValue:SetText("Coverage: n/a")
 
   ui.missingValue = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  ui.missingValue:SetPoint("TOPLEFT", 16, y - 16)
+  ui.missingValue:SetPoint("TOPLEFT", 16, -184)
   ui.missingValue:SetText("")
 
   ui.staleValue = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  ui.staleValue:SetPoint("TOPLEFT", 16, y - 32)
+  ui.staleValue:SetPoint("LEFT", ui.missingValue, "RIGHT", 14, 0)
   ui.staleValue:SetText("")
 
-  ui.summaryLabel = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-  ui.summaryLabel:SetPoint("TOPLEFT", 16, y - 54)
-  ui.summaryLabel:SetText("Summary")
+  ui.buyVendorBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+  ui.buyVendorBtn:SetSize(142, 22)
+  ui.buyVendorBtn:SetPoint("TOPRIGHT", -16, -170)
+  ui.buyVendorBtn:SetText("Buy Vendor Mats")
+  ui.buyVendorBtn:SetScript("OnClick", function()
+    if _G.FrugalForgeActions then
+      _G.FrugalForgeActions.BuyVendorMats()
+    end
+  end)
+
+  ui.searchAhBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+  ui.searchAhBtn:SetSize(84, 22)
+  ui.searchAhBtn:SetPoint("RIGHT", ui.buyVendorBtn, "LEFT", -6, 0)
+  ui.searchAhBtn:SetText("Search AH")
+  ui.searchAhBtn:SetScript("OnClick", function()
+    if _G.FrugalForgeActions then
+      _G.FrugalForgeActions.SearchAuctionHouse()
+    end
+  end)
+
+  ui.sendAucBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+  ui.sendAucBtn:SetSize(162, 22)
+  ui.sendAucBtn:SetPoint("RIGHT", ui.searchAhBtn, "LEFT", -6, 0)
+  ui.sendAucBtn:SetText("Send to Auctionator")
+  ui.sendAucBtn:SetScript("OnClick", function()
+    if _G.FrugalForgeActions then
+      _G.FrugalForgeActions.SendToAuctionator()
+    end
+  end)
 
   UIDropDownMenu_Initialize(ui.profDrop, function(self, level)
     local info = UIDropDownMenu_CreateInfo()
@@ -2999,8 +3690,12 @@ local function createUi()
         FrugalForgeDB.lastPlan = nil
         updateUi()
         local function regen()
-          buildTargetsFromUi()
-          generatePlan()
+          if FrugalForgeDB.settings.autoLive ~= false then
+            runLivePipeline({ forceTargets = true })
+          else
+            buildTargetsFromUi()
+            generatePlan()
+          end
         end
         if C_Timer and C_Timer.After then
           C_Timer.After(0.05, regen)
@@ -3020,54 +3715,57 @@ local function createUi()
   end
 
   -- Steps box
+  ui.stepsLabel = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+  ui.stepsLabel:SetPoint("TOPLEFT", 16, -204)
+  ui.stepsLabel:SetText("Leveling Steps |cff9ca3af(click a step to expand reagents)|r")
+
   local stepsScroll = CreateFrame("ScrollFrame", nil, f, "UIPanelScrollFrameTemplate")
-  stepsScroll:SetPoint("TOPLEFT", 16, y - 74)
-  stepsScroll:SetPoint("RIGHT", -36, -8)
+  stepsScroll:SetPoint("TOPLEFT", 16, -220)
+  stepsScroll:SetPoint("RIGHT", -36, 0)
   stepsScroll:SetHeight(180)
 
   local stepsContent = CreateFrame("Frame", nil, stepsScroll)
-  stepsContent:SetWidth(660)
+  stepsContent:SetWidth(688)
   stepsContent:SetHeight(1)
   stepsScroll:SetScrollChild(stepsContent)
   ui.stepsContent = stepsContent
 
-  -- Shopping box
-  local shopScroll = CreateFrame("ScrollFrame", nil, f, "UIPanelScrollFrameTemplate")
-  shopScroll:SetPoint("TOPLEFT", stepsScroll, "BOTTOMLEFT", 0, -8)
-  shopScroll:SetPoint("RIGHT", -36, -8)
-  shopScroll:SetHeight(180)
+  -- Interactive Shopping List
+  ui.shoppingLabel = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+  ui.shoppingLabel:SetPoint("TOPLEFT", stepsScroll, "BOTTOMLEFT", 0, -10)
+  ui.shoppingLabel:SetText("Shopping List |cff9ca3af(hover: alt mats  |  click at AH: search  |  shift-click: link)|r")
 
-  local shopBox = CreateFrame("ScrollingMessageFrame", nil, shopScroll)
-  shopBox:SetFontObject(GameFontHighlightSmall)
-  shopBox:SetWidth(660)
-  shopBox:SetHeight(180)
-  shopBox:SetJustifyH("LEFT")
-  shopBox:SetFading(false)
-  shopBox:SetMaxLines(4000)
-  shopBox:SetHyperlinksEnabled(true)
-  shopBox:SetScript("OnHyperlinkClick", function(_, link, text, button)
-    if SetItemRef then
-      SetItemRef(link, text, button)
-    end
-  end)
-  shopScroll:SetScrollChild(shopBox)
-  ui.shoppingBox = shopBox
+  local shopScroll = CreateFrame("ScrollFrame", nil, f, "UIPanelScrollFrameTemplate")
+  shopScroll:SetPoint("TOPLEFT", ui.shoppingLabel, "BOTTOMLEFT", 0, -4)
+  shopScroll:SetPoint("RIGHT", -36, 0)
+  shopScroll:SetHeight(204)
+
+  local shopContent = CreateFrame("Frame", nil, shopScroll)
+  shopContent:SetWidth(688)
+  shopContent:SetHeight(1)
+  shopScroll:SetScrollChild(shopContent)
+  ui.shoppingContent = shopContent
 
   -- Summary box
+  ui.summaryLabel = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+  ui.summaryLabel:SetPoint("TOPLEFT", shopScroll, "BOTTOMLEFT", 0, -10)
+  ui.summaryLabel:SetText("Summary")
+
   local summaryScroll = CreateFrame("ScrollFrame", nil, f, "UIPanelScrollFrameTemplate")
-  summaryScroll:SetPoint("TOPLEFT", shopScroll, "BOTTOMLEFT", 0, -8)
-  summaryScroll:SetPoint("BOTTOMRIGHT", -36, 8)
+  summaryScroll:SetPoint("TOPLEFT", ui.summaryLabel, "BOTTOMLEFT", 0, -4)
+  summaryScroll:SetPoint("BOTTOMRIGHT", -36, 12)
 
   local summaryBox = CreateFrame("EditBox", nil, summaryScroll)
   summaryBox:SetMultiLine(true)
   summaryBox:SetFontObject(GameFontHighlightSmall)
-  summaryBox:SetWidth(660)
+  summaryBox:SetWidth(688)
   summaryBox:SetAutoFocus(false)
   summaryBox:SetScript("OnEscapePressed", function() summaryBox:ClearFocus() end)
   summaryScroll:SetScrollChild(summaryBox)
   ui.summaryBox = summaryBox
 
   applyFontSize()
+  updateActionButtons()
 
   ui.frame = f
 
@@ -3079,7 +3777,7 @@ local function createUi()
 
   local gridColor = { 0.2, 0.8, 0.9, 0.15 }
   local gridStep = 50
-  local w, h = 740, 720
+  local w, h = 760, 750
   overlay.lines = {}
   for x = 0, w, gridStep do
     local line = overlay:CreateTexture(nil, "OVERLAY")
@@ -3188,7 +3886,6 @@ local function toggleUi()
   if ui.frame:IsShown() then
     ui.frame:Hide()
   else
-    updateUi()
     if ui.devOverlay then
       if FrugalForgeDB.settings and FrugalForgeDB.settings.devMode then
         ui.devOverlay:Show()
@@ -3197,6 +3894,11 @@ local function toggleUi()
       end
     end
     ui.frame:Show()
+    if FrugalForgeDB.settings and FrugalForgeDB.settings.autoLive ~= false then
+      runLivePipeline()
+    else
+      updateUi()
+    end
   end
 end
 
@@ -3208,9 +3910,6 @@ applyFontSize = function()
   if size < 8 then size = 8 end
   if size > 18 then size = 18 end
 
-  if ui.shoppingBox and ui.shoppingBox.SetFont then
-    ui.shoppingBox:SetFont(fontFile, size, fontFlags)
-  end
   if ui.summaryBox and ui.summaryBox.SetFont then
     ui.summaryBox:SetFont(fontFile, size, fontFlags)
   end
@@ -3219,6 +3918,14 @@ applyFontSize = function()
       if row.text and row.text.SetFont then
         row.text:SetFont(fontFile, size, fontFlags)
       end
+    end
+  end
+  if ui.shoppingRows then
+    for _, row in ipairs(ui.shoppingRows) do
+      if row.nameText and row.nameText.SetFont then row.nameText:SetFont(fontFile, size, fontFlags) end
+      if row.badgeText and row.badgeText.SetFont then row.badgeText:SetFont(fontFile, math.max(9, size - 1), fontFlags) end
+      if row.qtyText and row.qtyText.SetFont then row.qtyText:SetFont(fontFile, size, fontFlags) end
+      if row.costText and row.costText.SetFont then row.costText:SetFont(fontFile, size, fontFlags) end
     end
   end
 end
@@ -3515,6 +4222,10 @@ end
 
 local eventFrame = CreateFrame("Frame")
 eventFrame:RegisterEvent("ADDON_LOADED")
+pcall(eventFrame.RegisterEvent, eventFrame, "BAG_UPDATE_DELAYED")
+pcall(eventFrame.RegisterEvent, eventFrame, "SKILL_LINES_CHANGED")
+pcall(eventFrame.RegisterEvent, eventFrame, "TRADE_SKILL_SHOW")
+pcall(eventFrame.RegisterEvent, eventFrame, "TRADE_SKILL_LIST_UPDATE")
 eventFrame:SetScript("OnEvent", function(_, event, addon)
   if event == "ADDON_LOADED" and addon == ADDON_NAME then
     ensureDb()
@@ -3530,6 +4241,13 @@ eventFrame:SetScript("OnEvent", function(_, event, addon)
       })
     end
     updateUi()
-    print("|cff7dd3fcFrugalForge|r loaded. Use /frugal to open.")
+    print("|cff7dd3fcFrugalForge|r v1.3.0 loaded. Use /frugal to open.")
+  elseif event == "TRADE_SKILL_SHOW" or event == "TRADE_SKILL_LIST_UPDATE" then
+    scanKnownTradeSkillRecipes()
+    requestLiveRefresh(0.4, false)
+  elseif event == "SKILL_LINES_CHANGED" then
+    requestLiveRefresh(0.4, true)
+  elseif event == "BAG_UPDATE_DELAYED" then
+    requestLiveRefresh(0.4, false)
   end
 end)

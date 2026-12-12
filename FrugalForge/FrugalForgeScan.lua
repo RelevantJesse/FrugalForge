@@ -520,7 +520,7 @@ local function BuildExportJsonFromSnapshot(snap)
   return table.concat(parts)
 end
 
-local function FinishSnapshot()
+local function FinishSnapshot(silent)
   local rank = 3
 
   local realmName = GetRealmName()
@@ -592,7 +592,9 @@ local function FinishSnapshot()
   state.total = 0
   UpdateStatus()
 
-  Print("Scan complete. Items priced: " .. tostring(#(snapshot.prices or {})) .. ".")
+  if not silent then
+    Print("Scan complete. Items priced: " .. tostring(#(snapshot.prices or {})) .. ".")
+  end
 end
 
 local function BuildExportJson()
@@ -689,6 +691,15 @@ local function BuildWantedItemIdSet()
   return wanted, count
 end
 
+local function ExtractCharacterName(k)
+  if type(k) ~= "string" then return nil end
+  local name = string.match(k, "^(.-)%s%-%s")
+  if name and name ~= "" then return name end
+  name = string.match(k, "^(.-)%-[^%-]+$")
+  if name and name ~= "" then return name end
+  return k
+end
+
 local function BuildOwnedCountsByCharacterFromBagBrother(wantedSet)
   local function IsAddOnLoadedSafe(addonName)
     if C_AddOns and C_AddOns.IsAddOnLoaded then
@@ -730,13 +741,6 @@ local function BuildOwnedCountsByCharacterFromBagBrother(wantedSet)
     if type(k) ~= "string" then return false end
     local key = string.lower(k)
     return string.find(key, "guild", 1, true) or string.find(key, "vault", 1, true)
-  end
-
-  local function ExtractCharacterName(k)
-    if type(k) ~= "string" then return nil end
-    local name = string.match(k, "^(.-)%s%-%s")
-    if name and name ~= "" then return name end
-    return k
   end
 
   local bb, source = DetectBagDb()
@@ -1019,13 +1023,29 @@ local function BuildOwnedCountsByCharacterFromLiveBags(wantedSet)
   return counts, byCharacter, nil
 end
 
-local function ExportOwned()
+local function ExportOwned(silent, wantedOverride)
   EnsureDb()
 
-  local wantedSet, wantedCount = BuildWantedItemIdSet()
+  local wantedSet, wantedCount
+  if type(wantedOverride) == "table" then
+    wantedSet = {}
+    wantedCount = 0
+    for k, v in pairs(wantedOverride) do
+      local n = (v == true and tonumber(k)) or tonumber(v)
+      if n and n > 0 and not wantedSet[n] then
+        wantedSet[n] = true
+        wantedCount = wantedCount + 1
+      end
+    end
+  end
+  if not wantedSet or wantedCount == 0 then
+    wantedSet, wantedCount = BuildWantedItemIdSet()
+  end
   if wantedCount == 0 then
-    Print("No target itemIds loaded. Open /frugal, choose a profession, and Build Targets.")
-    return
+    if not silent then
+      Print("No target itemIds loaded. Open /frugal, choose a profession, and Build Targets.")
+    end
+    return nil, nil
   end
 
   local counts, byCharacter, err
@@ -1048,8 +1068,10 @@ local function ExportOwned()
     end
   end
   if not counts then
-    Print("Owned export failed: " .. tostring(err))
-    return
+    if not silent then
+      Print("Owned export failed: " .. tostring(err))
+    end
+    return nil, nil
   end
 
   local realmName = GetRealmName()
@@ -1064,18 +1086,8 @@ local function ExportOwned()
   end
   table.sort(items, function(a, b) return a.itemId < b.itemId end)
 
-  local snapshot = {
-    schema = "wowahplanner-owned-v1",
-    snapshotTimestampUtc = date("!%Y-%m-%dT%H:%M:%SZ", time()),
-    realmName = realmName,
-    realmSlug = realmSlug,
-    region = region,
-    gameVersion = FrugalScan_TargetGameVersion,
-    itemCount = #(items or {}),
-    items = items,
-  }
-
   local characters = {}
+  local byItemCharacter = {}
   if type(byCharacter) == "table" then
     local names = {}
     for name, _ in pairs(byCharacter) do table.insert(names, name) end
@@ -1085,6 +1097,8 @@ local function ExportOwned()
       for itemId, qty in pairs(byCharacter[name] or {}) do
         if qty and qty > 0 then
           table.insert(cItems, { itemId = itemId, qty = qty })
+          byItemCharacter[itemId] = byItemCharacter[itemId] or {}
+          byItemCharacter[itemId][name] = (byItemCharacter[itemId][name] or 0) + qty
         end
       end
       table.sort(cItems, function(a, b) return a.itemId < b.itemId end)
@@ -1092,13 +1106,31 @@ local function ExportOwned()
     end
   end
 
+  local snapshot = {
+    schema = "wowahplanner-owned-v1",
+    snapshotTimestampUtc = date("!%Y-%m-%dT%H:%M:%SZ", time()),
+    generatedAtEpochUtc = time(),
+    realmName = realmName,
+    realmSlug = realmSlug,
+    region = region,
+    gameVersion = FrugalScan_TargetGameVersion,
+    source = sourceLabel,
+    itemCount = #(items or {}),
+    items = items,
+    characters = characters,
+  }
+
   local json = BuildOwnedExportJsonFromCounts(snapshot, items, characters)
   FrugalScanDB.lastOwnedSnapshot = snapshot
+  FrugalScanDB.lastOwnedByCharacter = byItemCharacter
   if type(FrugalForgeDB) == "table" then
     FrugalForgeDB.lastOwnedSnapshot = snapshot
   end
   FrugalScanDB.lastOwnedJson = json
-  Print("Owned items imported (" .. tostring(snapshot.itemCount or 0) .. " items).")
+  if not silent then
+    Print("Owned items imported (" .. tostring(snapshot.itemCount or 0) .. " items via " .. tostring(sourceLabel) .. ").")
+  end
+  return snapshot, sourceLabel
 end
 
 ShowExportFrame = function(textOverride, titleOverride)
@@ -1646,12 +1678,12 @@ end
 local function QueryModernNextItem()
   if not state.running then return end
   if not state.queue or #state.queue == 0 then
-    FinishScan()
+    FinishSnapshot()
     return
   end
   if not IsAtAuctionHouse() then
     Print("Auction House closed before scan finished. Saving partial results.")
-    FinishScan()
+    FinishSnapshot()
     return
   end
   local itemId = table.remove(state.queue, 1)
@@ -1791,7 +1823,7 @@ local function StartScan(queueOverride)
       Print("Imported " .. tostring(pricedFromAuc) .. "/" .. tostring(totalQueued) .. " prices from Auctionator.")
     end
     if #remaining == 0 then
-      FinishScan()
+      FinishSnapshot()
       return
     end
     if C_AuctionHouse and IsAtAuctionHouse() then
@@ -1805,7 +1837,7 @@ local function StartScan(queueOverride)
       return
     end
     if pricedFromAuc > 0 then
-      FinishScan()
+      FinishSnapshot()
       return
     end
     Print("Open the Auction House (or run an Auctionator full scan first) to price items.")
@@ -1974,6 +2006,111 @@ SlashCmdList["FRUGALSCAN"] = function(msg)
 
   Print("Commands: /frugalscan start | item <id|link> | stop | status | export | owned | owneddebug | options | log | clearlog | debug | verbose")
 end
+
+local function ImportAuctionatorPricesSilent(itemIds)
+  EnsureDb()
+  if not IsAuctionatorReady() then
+    return false, 0, 0
+  end
+
+  local list = {}
+  local seen = {}
+  if type(itemIds) == "table" and #itemIds > 0 then
+    for _, id in ipairs(itemIds) do
+      local n = tonumber(id)
+      if n and n > 0 and not seen[n] and not IsVendorItem(n) then
+        seen[n] = true
+        table.insert(list, n)
+      end
+    end
+  else
+    local wantedSet = BuildWantedItemIdSet()
+    for id in pairs(wantedSet) do
+      if id and id > 0 and not seen[id] and not IsVendorItem(id) then
+        seen[id] = true
+        table.insert(list, id)
+      end
+    end
+  end
+
+  if #list == 0 then
+    return false, 0, 0
+  end
+
+  local merged = {}
+  local base = FrugalScanDB and FrugalScanDB.lastSnapshot or nil
+  if base and type(base.prices) == "table" then
+    for _, p in ipairs(base.prices) do
+      if p and p.itemId then
+        merged[p.itemId] = {
+          itemId = p.itemId,
+          minUnitBuyoutCopper = p.minUnitBuyoutCopper,
+          totalQuantity = p.totalQuantity or 1,
+        }
+      end
+    end
+  end
+
+  local priced = 0
+  for _, itemId in ipairs(list) do
+    local ok, price = pcall(Auctionator.API.v1.GetAuctionPriceByItemID, ADDON_NAME, itemId)
+    if ok and type(price) == "number" and price > 0 then
+      local copper = math.floor(price + 0.5)
+      merged[itemId] = {
+        itemId = itemId,
+        minUnitBuyoutCopper = copper,
+        totalQuantity = 1,
+      }
+      priced = priced + 1
+    end
+  end
+
+  if priced == 0 then
+    return false, 0, #list
+  end
+
+  local pricesOut = {}
+  for _, p in pairs(merged) do
+    table.insert(pricesOut, p)
+  end
+  table.sort(pricesOut, function(a, b) return a.itemId < b.itemId end)
+
+  local realmName = GetRealmName()
+  local realmSlug = NormalizeRealmSlug(realmName)
+  local region = DetectRegion()
+  local snapshot = {
+    schema = "wowahplanner-scan-v1",
+    snapshotTimestampUtc = date("!%Y-%m-%dT%H:%M:%SZ", time()),
+    realmName = realmName,
+    faction = UnitFactionGroup("player"),
+    region = region,
+    realmSlug = realmSlug,
+    gameVersion = FrugalScan_TargetGameVersion,
+    targetProfessionId = FrugalScan_TargetProfessionId,
+    targetProfessionName = FrugalScan_TargetProfessionName,
+    generatedAtEpochUtc = time(),
+    priceRank = 1,
+    source = "Auctionator",
+    prices = pricesOut,
+  }
+
+  FrugalScanDB.lastSnapshot = snapshot
+  FrugalScanDB.lastGeneratedAtEpochUtc = snapshot.generatedAtEpochUtc
+  return true, priced, #list
+end
+
+_G.FrugalScanAPI = {
+  IsAuctionatorReady = IsAuctionatorReady,
+  IsAtAuctionHouse = IsAtAuctionHouse,
+  ImportAuctionatorPricesSilent = ImportAuctionatorPricesSilent,
+  ImportOwnedSilent = function(wantedOverride)
+    return ExportOwned(true, wantedOverride)
+  end,
+  GetOwnedByCharacter = function()
+    return FrugalScanDB and FrugalScanDB.lastOwnedByCharacter or nil
+  end,
+  StartScan = StartScan,
+}
 
 TryRegisterOptions = function() end
 -- Options UI removed; FrugalScan no longer registers settings panels.
