@@ -1,3 +1,10 @@
+## 1.4.1 - 2026-12-13
+
+- Added dedicated **WoW Forever (`1.60.1`) static recipe & producer libraries** (`FrugalForge_Data_Forever.lua` and `FrugalForge_Data_Producers_Forever.lua`, 2,036 recipes + 111 smelting/intermediate producers across all 8 crafting professions) generated from `wowf` `1.60.1.71346` DB2 tables so Forever's custom skill thresholds, reagents, and new recipes work accurately out of the box.
+- Auto-selects the Forever dataset on `1.60.x` clients (and clears stale cached targets when switching datasets), while preserving the Anniversary dataset on TBC Classic.
+- Added opposite-faction recipe filtering so Horde/Alliance-exclusive recipes aren't recommended to the wrong faction.
+- Added live profession-window difficulty calibration (`C_TradeSkillUI` `relativeDifficulty` + lowered `minSkill` adjustment) as an automatic safety net for future hotfixes, plus a dataset/calibration indicator in the UI footer.
+
 ## 1.4.0 - 2026-12-12
 
 - Complete modern dark slate UI overhaul (`FrugalForgeUI.lua`): custom Profession Picker (learned professions sorted first with live skill), Skill Progress Bar, prominent Estimated Cost + Coverage header, and a 3-tab workspace (`Route`, `Shopping`, `Settings`) with quick-filter pills.

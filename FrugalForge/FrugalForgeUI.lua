@@ -255,7 +255,7 @@ local function ReadAddonVersion()
   if GetAddOnMetadata then
     return GetAddOnMetadata(name, "Version") or GetAddOnMetadata("FrugalForge", "Version")
   end
-  return "1.4.0"
+  return "1.4.1"
 end
 
 -- Profession Picker Popover
@@ -1560,7 +1560,31 @@ function UI.UpdateScanStatus()
   else
     local db = _G.FrugalForgeDB
     local autoOn = not (db and db.settings and db.settings.autoLive == false)
-    text = autoOn and "|cff4ade80Auto-Live active|r  |cff64748b(Auctionator + Syndicator)|r" or "|cff94a3b8Manual mode|r"
+    local app = _G.FrugalForgeApp
+    local selProf = app and type(app.getProfessionById) == "function" and db and db.settings and app.getProfessionById(db.settings.selectedProfessionId) or nil
+    local profName = (db and db.lastPlan and db.lastPlan.professionName) or (selProf and selProf.name) or nil
+    local calCount = 0
+    if profName and db and type(db.liveRecipeBounds) == "table" then
+      local pMap = db.liveRecipeBounds[string.lower(profName)]
+      if type(pMap) == "table" then
+        for _ in pairs(pMap) do calCount = calCount + 1 end
+      end
+    end
+    local calText = ""
+    if app and app.isWowForever then
+      if calCount > 0 then
+        calText = string.format("  |cff38bdf8Forever DB|r |cff64748b(+%d live)|r", calCount)
+      else
+        calText = "  |cff38bdf8Forever DB (1.60.1)|r"
+      end
+    elseif profName then
+      if calCount > 0 then
+        calText = string.format("  |cff38bdf8Calibrated (%d)|r", calCount)
+      else
+        calText = string.format("  |cfffbbf24Open %s window to calibrate skillups|r", profName)
+      end
+    end
+    text = (autoOn and "|cff4ade80Auto-Live active|r" or "|cff94a3b8Manual mode|r") .. calText
   end
   if f.footerLeft then f.footerLeft:SetText(text) end
   if f.statusScan then

@@ -5,6 +5,39 @@ local GetItemCountCompat = (C_Item and C_Item.GetItemCount) or GetItemCount
 local GetItemIconCompat = (C_Item and C_Item.GetItemIconByID) or GetItemIcon
 local InsertLinkCompat = (ChatFrameUtil and ChatFrameUtil.InsertLink) or ChatEdit_InsertLink
 
+local function isWowForeverClient()
+  if type(GetBuildInfo) == "function" then
+    local _, _, _, toc = GetBuildInfo()
+    if type(toc) == "number" and toc >= 16000 and toc < 20000 then
+      return true
+    end
+  end
+  return false
+end
+
+local IS_WOW_FOREVER = isWowForeverClient()
+
+local function getProfessionDataset()
+  if IS_WOW_FOREVER and type(_G.FrugalForgeData_Forever) == "table" then
+    return _G.FrugalForgeData_Forever
+  end
+  return _G.FrugalForgeData_Anniversary
+end
+
+local function getProducersDataset()
+  if IS_WOW_FOREVER and type(_G.FrugalForgeProducers_Forever) == "table" then
+    return _G.FrugalForgeProducers_Forever
+  end
+  return _G.FrugalForgeProducers
+end
+
+local function getDatasetKey()
+  if IS_WOW_FOREVER and type(_G.FrugalForgeData_Forever) == "table" then
+    return "forever-" .. tostring(_G.FrugalForgeData_Forever.build or "1.60.1")
+  end
+  return "anniversary"
+end
+
 local function ts()
   return date("%Y-%m-%d %H:%M:%S", time())
 end
@@ -75,7 +108,7 @@ local ENCHANT_SHARD_IDS = {
 
 local function isEnchantShard(itemId)
   if ENCHANT_SHARD_IDS[itemId] then return true end
-  local data = _G.FrugalForgeData_Anniversary
+  local data = getProfessionDataset()
   local name = data and data.items and data.items[itemId]
   if not name and type(GetItemInfoCompat) == "function" then
     name = GetItemInfoCompat(itemId)
@@ -86,7 +119,7 @@ end
 local function getProducersByOutput()
   if PRODUCERS_BY_OUTPUT then return PRODUCERS_BY_OUTPUT end
   local map = {}
-  local data = _G.FrugalForgeProducers
+  local data = getProducersDataset()
   if type(data) == "table" then
     for _, p in ipairs(data) do
       if type(p) == "table" and p.outputItemId then
@@ -155,6 +188,20 @@ local function ensureDb()
     FrugalForgeDB.settings.trainerAndKnownOnly = false
   end
   FrugalForgeDB.knownRecipes = FrugalForgeDB.knownRecipes or {}
+  local dsKey = getDatasetKey()
+  if FrugalForgeDB.datasetKey ~= dsKey then
+    FrugalForgeDB.datasetKey = dsKey
+    FrugalForgeDB.targets = nil
+    FrugalForgeDB.scanTargets = nil
+    FrugalForgeDB.lastPlan = nil
+    FrugalForgeDB.liveRecipeBounds = {}
+    FrugalForgeDB.liveRecipeBoundsVersion = 3
+  elseif FrugalForgeDB.liveRecipeBoundsVersion ~= 3 then
+    FrugalForgeDB.liveRecipeBounds = {}
+    FrugalForgeDB.liveRecipeBoundsVersion = 3
+  else
+    FrugalForgeDB.liveRecipeBounds = FrugalForgeDB.liveRecipeBounds or {}
+  end
   FrugalForgeDB.lastPlan = FrugalForgeDB.lastPlan or nil
 
   if type(FrugalForgeDB.targets) == "table" and type(FrugalForgeDB.targets.reagentIds) == "table" then
@@ -256,7 +303,7 @@ local function copperToText(c)
 end
 
 local function getItemName(itemId)
-  local data = FrugalForgeData_Anniversary
+  local data = getProfessionDataset()
   if data and type(data.items) == "table" then
     local name = data.items[itemId]
     if name then return name end
@@ -310,23 +357,321 @@ local function getCharKey()
   return tostring(name) .. "-" .. tostring(realm)
 end
 
+local NUMERIC_DIFFICULTY_MAP = {
+  [0] = "optimal",
+  [1] = "medium",
+  [2] = "easy",
+  [3] = "trivial",
+}
+
+local function normalizeDifficultyType(skillType)
+  if type(skillType) == "string" then
+    local low = string.lower(skillType)
+    if low == "optimal" or low == "medium" or low == "easy" or low == "trivial" then
+      return low
+    end
+  elseif type(skillType) == "number" then
+    return NUMERIC_DIFFICULTY_MAP[skillType]
+  end
+  return nil
+end
+
+local function getRecipeLiveDifficulty(info)
+  if type(info) ~= "table" then return nil end
+  if info.relativeDifficulty ~= nil then
+    local mapped = normalizeDifficultyType(info.relativeDifficulty)
+    if mapped then return mapped end
+  end
+  if type(info.difficulty) == "string" then
+    return normalizeDifficultyType(info.difficulty)
+  end
+  return nil
+end
+
+local function recordLiveDifficulty(profName, recipeName, skillType, rank)
+  if type(profName) ~= "string" or profName == "" then return false end
+  if type(recipeName) ~= "string" or recipeName == "" then return false end
+  rank = tonumber(rank)
+  if not rank or rank <= 0 then return false end
+  local diff = normalizeDifficultyType(skillType)
+  if not diff then return false end
+
+  ensureDb()
+  local pKey = string.lower(profName)
+  local rKey = string.lower(recipeName)
+  FrugalForgeDB.liveRecipeBounds[pKey] = FrugalForgeDB.liveRecipeBounds[pKey] or {}
+  local obs = FrugalForgeDB.liveRecipeBounds[pKey][rKey]
+  if type(obs) ~= "table" then
+    obs = {}
+    FrugalForgeDB.liveRecipeBounds[pKey][rKey] = obs
+  end
+
+  local changed = false
+  if not obs.maxMinSkill or rank < obs.maxMinSkill then
+    obs.maxMinSkill = rank
+    changed = true
+  end
+  if diff == "trivial" then
+    if not obs.maxGrayAt or rank < obs.maxGrayAt then
+      obs.maxGrayAt = rank
+      changed = true
+    end
+    if obs.minGrayAt and obs.minGrayAt > rank then
+      obs.minGrayAt = rank
+      changed = true
+    end
+  elseif diff == "easy" then
+    local maxY = rank - 1
+    if not obs.maxYellowUntil or maxY < obs.maxYellowUntil then
+      obs.maxYellowUntil = maxY
+      changed = true
+    end
+    if not obs.minGrayAt or (rank + 1) > obs.minGrayAt then
+      obs.minGrayAt = rank + 1
+      changed = true
+    end
+    if obs.maxGrayAt and obs.maxGrayAt <= rank then
+      obs.maxGrayAt = nil
+      changed = true
+    end
+  elseif diff == "medium" then
+    local maxO = rank - 1
+    if not obs.maxOrangeUntil or maxO < obs.maxOrangeUntil then
+      obs.maxOrangeUntil = maxO
+      changed = true
+    end
+    if not obs.minGrayAt or (rank + 1) > obs.minGrayAt then
+      obs.minGrayAt = rank + 1
+      changed = true
+    end
+    if obs.maxGrayAt and obs.maxGrayAt <= rank then
+      obs.maxGrayAt = nil
+      changed = true
+    end
+  elseif diff == "optimal" then
+    if not obs.minOrangeUntil or rank > obs.minOrangeUntil then
+      obs.minOrangeUntil = rank
+      changed = true
+    end
+    if not obs.minGrayAt or (rank + 1) > obs.minGrayAt then
+      obs.minGrayAt = rank + 1
+      changed = true
+    end
+    if obs.maxGrayAt and obs.maxGrayAt <= rank then
+      obs.maxGrayAt = nil
+      changed = true
+    end
+  end
+
+  obs.lastType = diff
+  obs.lastRank = rank
+  return changed
+end
+
+local function getEffectiveSkillBounds(profName, r)
+  local minSkill = r.minSkill or 0
+  local orange = r.orangeUntil or minSkill
+  local yellow = r.yellowUntil or orange
+  local green = r.greenUntil or yellow
+  local gray = r.grayAt or (green + 1)
+
+  if type(profName) == "string" and profName ~= "" and type(r.name) == "string" and r.name ~= "" then
+    local pMap = FrugalForgeDB and FrugalForgeDB.liveRecipeBounds and FrugalForgeDB.liveRecipeBounds[string.lower(profName)]
+    local obs = pMap and pMap[string.lower(r.name)]
+    if type(obs) == "table" then
+      if obs.maxMinSkill and obs.maxMinSkill < minSkill then
+        local minShift = minSkill - obs.maxMinSkill
+        minSkill = obs.maxMinSkill
+        orange = math.max(minSkill, orange - minShift)
+        yellow = math.max(orange, yellow - minShift)
+        green = math.max(yellow, green - minShift)
+        gray = math.max(green + 1, gray - minShift)
+      end
+      if obs.maxOrangeUntil and obs.maxOrangeUntil < orange then
+        local shift = orange - obs.maxOrangeUntil
+        orange = obs.maxOrangeUntil
+        yellow = math.max(orange, yellow - shift)
+        green = math.max(yellow, green - shift)
+        gray = math.max(green + 1, gray - shift)
+      end
+      if obs.maxYellowUntil and obs.maxYellowUntil < yellow then
+        local shift = yellow - obs.maxYellowUntil
+        yellow = obs.maxYellowUntil
+        if orange > yellow then orange = yellow end
+        green = math.max(yellow, green - shift)
+        gray = math.max(green + 1, gray - shift)
+      end
+      if obs.maxGrayAt and obs.maxGrayAt < gray then
+        gray = obs.maxGrayAt
+      end
+      if obs.minOrangeUntil and obs.minOrangeUntil > orange then
+        orange = obs.minOrangeUntil
+      end
+      if obs.minGrayAt and obs.minGrayAt > gray then
+        gray = obs.minGrayAt
+      end
+      -- Enforce clean monotonic band ordering
+      if gray < 1 then gray = 1 end
+      if green >= gray then green = gray - 1 end
+      if yellow > green then yellow = green end
+      if orange > yellow then orange = yellow end
+      if minSkill > orange and orange > 0 then minSkill = orange end
+    end
+  end
+
+  return orange, yellow, green, gray, minSkill
+end
+
+local getProfessionSkillByName
+
+local function normalizeProfKeyName(name)
+  if type(name) ~= "string" or name == "" then return nil end
+  local cleaned = name:gsub("^Classic%s+", ""):gsub("^Outland%s+", ""):gsub("^Burning Crusade%s+", "")
+  cleaned = cleaned:gsub("^%s+", ""):gsub("%s+$", "")
+  if cleaned == "" then return nil end
+  return cleaned
+end
+
+local function isTradeSkillContextValid()
+  if not C_TradeSkillUI then return false end
+  if type(C_TradeSkillUI.IsTradeSkillReady) == "function" and not C_TradeSkillUI.IsTradeSkillReady() then
+    return false
+  end
+  if type(C_TradeSkillUI.IsDataSourceChanging) == "function" and C_TradeSkillUI.IsDataSourceChanging() then
+    return false
+  end
+  if type(C_TradeSkillUI.IsTradeSkillLinked) == "function" then
+    local okL, isLinked, linkedName = pcall(C_TradeSkillUI.IsTradeSkillLinked)
+    if okL and (isLinked or (type(linkedName) == "string" and linkedName ~= "")) then
+      return false
+    end
+  end
+  if type(C_TradeSkillUI.IsTradeSkillGuild) == "function" then
+    local okG, isGuild = pcall(C_TradeSkillUI.IsTradeSkillGuild)
+    if okG and isGuild then return false end
+  end
+  if type(C_TradeSkillUI.IsNPCCrafting) == "function" then
+    local okN, isNpc = pcall(C_TradeSkillUI.IsNPCCrafting)
+    if okN and isNpc then return false end
+  end
+  return true
+end
+
+local function recipeMatchesActiveProfession(recipeID, activeProfID, activeProfName)
+  if not C_TradeSkillUI or not recipeID then return true end
+  if type(C_TradeSkillUI.GetTradeSkillLineForRecipe) == "function" then
+    local ok, tradeSkillID, skillLineName, parentTradeSkillID = pcall(C_TradeSkillUI.GetTradeSkillLineForRecipe, recipeID)
+    if ok then
+      if activeProfID and activeProfID > 0 then
+        if parentTradeSkillID and parentTradeSkillID > 0 then
+          return parentTradeSkillID == activeProfID
+        end
+        if tradeSkillID and tradeSkillID > 0 and tradeSkillID == activeProfID then
+          return true
+        end
+        if tradeSkillID and tradeSkillID > 0 and type(C_TradeSkillUI.GetProfessionInfoBySkillLineID) == "function" then
+          local okP, pInfo = pcall(C_TradeSkillUI.GetProfessionInfoBySkillLineID, tradeSkillID)
+          if okP and type(pInfo) == "table" then
+            local baseId = (pInfo.parentProfessionID and pInfo.parentProfessionID > 0 and pInfo.parentProfessionID) or pInfo.professionID
+            if baseId and baseId > 0 then
+              return baseId == activeProfID
+            end
+          end
+        end
+      end
+      if activeProfName and type(skillLineName) == "string" and skillLineName ~= "" then
+        local normLine = normalizeProfKeyName(skillLineName)
+        if normLine then
+          return string.lower(normLine) == string.lower(activeProfName)
+        end
+      end
+    end
+  end
+  return true
+end
+
 local function scanKnownTradeSkillRecipes()
   ensureDb()
   local key = getCharKey()
   FrugalForgeDB.knownRecipes[key] = FrugalForgeDB.knownRecipes[key] or {}
   local store = FrugalForgeDB.knownRecipes[key]
   local added = 0
+  local calibrated = 0
+  local activeProfName, activeProfID, activeRank = nil, nil, nil
 
-  if C_TradeSkillUI and type(C_TradeSkillUI.GetAllRecipeIDs) == "function" and type(C_TradeSkillUI.GetRecipeInfo) == "function" then
+  if C_TradeSkillUI and isTradeSkillContextValid() then
+    if type(C_TradeSkillUI.GetBaseProfessionInfo) == "function" then
+      local okBase, baseInfo = pcall(C_TradeSkillUI.GetBaseProfessionInfo)
+      if okBase and type(baseInfo) == "table" then
+        local rawName = (type(baseInfo.parentProfessionName) == "string" and baseInfo.parentProfessionName ~= "" and baseInfo.parentProfessionName)
+          or baseInfo.professionName
+        activeProfName = normalizeProfKeyName(rawName)
+        if baseInfo.parentProfessionID and baseInfo.parentProfessionID > 0 then
+          activeProfID = baseInfo.parentProfessionID
+        elseif baseInfo.professionID and baseInfo.professionID > 0 then
+          activeProfID = baseInfo.professionID
+        end
+        local rNum = tonumber(baseInfo.skillLevel)
+        if rNum and rNum > 0 then
+          activeRank = rNum
+        end
+      end
+    end
+    if type(C_TradeSkillUI.GetChildProfessionInfo) == "function" then
+      local okChild, childInfo = pcall(C_TradeSkillUI.GetChildProfessionInfo)
+      if okChild and type(childInfo) == "table" then
+        local rawName = (type(childInfo.parentProfessionName) == "string" and childInfo.parentProfessionName ~= "" and childInfo.parentProfessionName)
+          or childInfo.professionName
+        activeProfName = activeProfName or normalizeProfKeyName(rawName)
+        if not activeProfID then
+          if childInfo.parentProfessionID and childInfo.parentProfessionID > 0 then
+            activeProfID = childInfo.parentProfessionID
+          elseif childInfo.professionID and childInfo.professionID > 0 then
+            activeProfID = childInfo.professionID
+          end
+        end
+        local rNum = tonumber(childInfo.skillLevel)
+        if rNum and rNum > 0 then
+          activeRank = rNum
+        end
+      end
+    end
+  end
+
+  if (not activeProfName or not activeRank) and type(GetTradeSkillLine) == "function" then
+    local okLine, pName, pRank = pcall(GetTradeSkillLine)
+    if okLine and type(pName) == "string" and pName ~= "" and pName ~= "UNKNOWN" then
+      activeProfName = activeProfName or normalizeProfKeyName(pName)
+      local rNum = tonumber(pRank)
+      if (not activeRank or activeRank <= 0) and rNum and rNum > 0 then activeRank = rNum end
+    end
+  end
+
+  if activeProfName and (not activeRank or activeRank <= 0) then
+    local liveSkill = select(1, getProfessionSkillByName(activeProfName))
+    if liveSkill and liveSkill > 0 then
+      activeRank = liveSkill
+    end
+  end
+
+  if C_TradeSkillUI and isTradeSkillContextValid() and type(C_TradeSkillUI.GetAllRecipeIDs) == "function" and type(C_TradeSkillUI.GetRecipeInfo) == "function" then
     local okIds, ids = pcall(C_TradeSkillUI.GetAllRecipeIDs)
     if okIds and type(ids) == "table" then
       for _, recipeID in ipairs(ids) do
-        local okInfo, info = pcall(C_TradeSkillUI.GetRecipeInfo, recipeID)
-        if okInfo and type(info) == "table" and info.learned == true and type(info.name) == "string" and info.name ~= "" then
-          local norm = string.lower(info.name)
-          if not store[norm] then
-            store[norm] = true
-            added = added + 1
+        if recipeMatchesActiveProfession(recipeID, activeProfID, activeProfName) then
+          local okInfo, info = pcall(C_TradeSkillUI.GetRecipeInfo, recipeID)
+          if okInfo and type(info) == "table" and info.learned == true and type(info.name) == "string" and info.name ~= "" then
+            local norm = string.lower(info.name)
+            if not store[norm] then
+              store[norm] = true
+              added = added + 1
+            end
+            local liveDiff = getRecipeLiveDifficulty(info)
+            if activeProfName and activeRank and liveDiff then
+              if recordLiveDifficulty(activeProfName, info.name, liveDiff, activeRank) then
+                calibrated = calibrated + 1
+              end
+            end
           end
         end
       end
@@ -344,12 +689,21 @@ local function scanKnownTradeSkillRecipes()
             store[norm] = true
             added = added + 1
           end
+          if activeProfName and activeRank and skillType then
+            if recordLiveDifficulty(activeProfName, skillName, skillType, activeRank) then
+              calibrated = calibrated + 1
+            end
+          end
         end
       end
     end
   end
 
-  return added
+  if calibrated > 0 and activeProfName then
+    DEFAULT_CHAT_FRAME:AddMessage(string.format("|cff7dd3fcFrugalForge|r: Calibrated %d %s recipe(s) at skill %d from live profession window.", calibrated, activeProfName, activeRank or 0))
+  end
+
+  return added, calibrated
 end
 
 local function isRecipeNameKnown(name)
@@ -416,7 +770,7 @@ local function buildTargetsFromUi()
       if type(getProfessionByName) == "function" then
         byName = getProfessionByName(dropdownText)
       else
-        local data = FrugalForgeData_Anniversary
+        local data = getProfessionDataset()
         if data and type(data.professions) == "table" then
           local target = tostring(dropdownText or ""):lower()
           for _, p in ipairs(data.professions) do
@@ -567,7 +921,7 @@ local function normalizeProfessionName(name)
   return s
 end
 
-local function getProfessionSkillByName(targetName)
+getProfessionSkillByName = function(targetName)
   local targetNorm = normalizeProfessionName(targetName)
   if not targetNorm then return nil, nil end
 
@@ -610,10 +964,9 @@ local function hasProfession(targetName)
 end
 
 local function getProfessionList()
-  local data = FrugalForgeData_Anniversary
+  local data = getProfessionDataset()
   if not data or type(data.professions) ~= "table" then return {} end
-  local build = select(4, GetBuildInfo())
-  if type(build) == "number" and build >= 16000 and build < 20000 then
+  if IS_WOW_FOREVER then
     local filtered = {}
     for _, p in ipairs(data.professions) do
       if p and p.name ~= "Jewelcrafting" then
@@ -697,11 +1050,14 @@ buildTargetsForProfession = function(professionId, targetSkill)
   end
 
     local includeNonTrainer = (FrugalForgeDB.settings.includeNonTrainerRecipes ~= false)
+    local playerFaction = (type(UnitFactionGroup) == "function" and select(1, UnitFactionGroup("player"))) or nil
     for _, r in ipairs(prof.recipes or {}) do
-      local minSkill = r.minSkill or 0
-      local grayAt = r.grayAt or 0
+      local _, _, _, grayAt, effMinSkill = getEffectiveSkillBounds(prof.name, r)
+      local minSkill = effMinSkill or r.minSkill or 0
       if minSkill <= maxSkill and grayAt > currentSkill then
-        if r.learnedByTrainer == false and not includeNonTrainer then
+        if r.faction and playerFaction and r.faction ~= playerFaction then
+          -- skip opposite-faction recipes
+        elseif r.learnedByTrainer == false and not includeNonTrainer then
           -- skip recipes that require a purchased recipe item
         else
         if recipeUsesOgreTannin(r) then
@@ -1484,6 +1840,7 @@ end
 
 generatePlan = function()
   ensureDb()
+  scanKnownTradeSkillRecipes()
   local prices, priceCount, ownedMap, ownedCount, ownedByChar, snap, owned = buildMaps()
 
   local storedTargets = (FrugalForgeDB.targets and type(FrugalForgeDB.targets.targets) == "table" and #FrugalForgeDB.targets.targets > 0) and FrugalForgeDB.targets or nil
@@ -2005,10 +2362,7 @@ generatePlan = function()
   end
 
   local function chanceForSkill(skill, r)
-    local orange = r.orangeUntil or r.minSkill or 0
-    local yellow = r.yellowUntil or orange
-    local green = r.greenUntil or yellow
-    local gray = r.grayAt or green
+    local orange, yellow, green, gray = getEffectiveSkillBounds(targetProfessionName, r)
     if skill <= orange then return 1 end
     if skill <= yellow then return bandChance(skill, orange, yellow, 0.75, 0.35, 2.5) end
     if skill <= green then return bandChance(skill, yellow, green, 0.25, 0.10, 2.5) end
@@ -2231,11 +2585,13 @@ generatePlan = function()
         missing = missing + 1
       end
 
+      local effOrange, _, _, effGray, effMinSkill = getEffectiveSkillBounds(targetProfessionName, r)
       local infoEntry = {
         recipe = r,
         recipeId = r.recipeId,
-        minSkill = r.minSkill or 0,
-        grayAt = r.grayAt or (r.greenUntil or r.yellowUntil or r.minSkill or 0),
+        minSkill = effMinSkill or r.minSkill or 0,
+        orangeUntil = effOrange,
+        grayAt = effGray,
         name = r.name or r.recipeId or "recipe",
         outputItemId = r.createsItemId,
         leaf = leaf,
@@ -2591,7 +2947,7 @@ generatePlan = function()
     if r.info.requiresRecipe and not isRecipeKnown(r.info) then
       recipeNeeds[r.info.recipe.recipeId or r.info.name or "recipe"] = r.info
     end
-    local orangeUntil = (r.info.recipe and (r.info.recipe.orangeUntil or r.info.recipe.minSkill)) or r.info.minSkill or 0
+    local orangeUntil = r.info.orangeUntil or (r.info.recipe and (r.info.recipe.orangeUntil or r.info.recipe.minSkill)) or r.info.minSkill or 0
     local isOrangeRange = (displayEnd - 1) <= orangeUntil
     local craftPrefix = isOrangeRange and "" or "~"
     local function getOwnedForSteps(itemId)
@@ -4626,6 +4982,8 @@ _G.FrugalForgeApp = {
       SlashCmdList["FRUGALFORGE"]("debug")
     end
   end,
+  isWowForever = IS_WOW_FOREVER,
+  getDatasetKey = getDatasetKey,
 }
 
 local eventFrame = CreateFrame("Frame")
@@ -4633,7 +4991,9 @@ eventFrame:RegisterEvent("ADDON_LOADED")
 pcall(eventFrame.RegisterEvent, eventFrame, "BAG_UPDATE_DELAYED")
 pcall(eventFrame.RegisterEvent, eventFrame, "SKILL_LINES_CHANGED")
 pcall(eventFrame.RegisterEvent, eventFrame, "TRADE_SKILL_SHOW")
+pcall(eventFrame.RegisterEvent, eventFrame, "TRADE_SKILL_UPDATE")
 pcall(eventFrame.RegisterEvent, eventFrame, "TRADE_SKILL_LIST_UPDATE")
+pcall(eventFrame.RegisterEvent, eventFrame, "TRADE_SKILL_DATA_SOURCE_CHANGED")
 eventFrame:SetScript("OnEvent", function(_, event, addon)
   if event == "ADDON_LOADED" and addon == ADDON_NAME then
     ensureDb()
@@ -4649,10 +5009,17 @@ eventFrame:SetScript("OnEvent", function(_, event, addon)
       })
     end
     updateUi()
-    print("|cff7dd3fcFrugalForge|r v1.4.0 loaded. Use /frugal to open.")
-  elseif event == "TRADE_SKILL_SHOW" or event == "TRADE_SKILL_LIST_UPDATE" then
+    print("|cff7dd3fcFrugalForge|r v1.4.1 loaded. Use /frugal to open.")
+  elseif event == "TRADE_SKILL_SHOW" or event == "TRADE_SKILL_UPDATE" or event == "TRADE_SKILL_LIST_UPDATE" or event == "TRADE_SKILL_DATA_SOURCE_CHANGED" then
     scanKnownTradeSkillRecipes()
-    requestLiveRefresh(0.4, false)
+    if C_Timer and C_Timer.After then
+      C_Timer.After(0.15, function()
+        scanKnownTradeSkillRecipes()
+        requestLiveRefresh(0.25, true)
+      end)
+    else
+      requestLiveRefresh(0.4, true)
+    end
   elseif event == "SKILL_LINES_CHANGED" then
     requestLiveRefresh(0.4, true)
   elseif event == "BAG_UPDATE_DELAYED" then

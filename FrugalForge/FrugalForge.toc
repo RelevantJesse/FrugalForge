@@ -2,14 +2,16 @@
 ## Title: FrugalForge
 ## Notes: Modern profession leveling optimizer with transition-mat smelting/crafting, opportunity-cost owned mats, one-click vendor auto-buy, and Auctionator integration.
 ## Author: RelevantJesse
-## Version: 1.4.0
+## Version: 1.4.1
 ## OptionalDeps: Auctionator, Syndicator, BagBrother
 ## X-Curse-Project-ID: 1453253
 ## SavedVariables: FrugalForgeDB, FrugalScanDB, FrugalScan_TargetItemIds
 
 FrugalForge_Data_VendorPrices.lua
 FrugalForge_Data_Producers.lua
+FrugalForge_Data_Producers_Forever.lua
 FrugalForge_Data_Anniversary.lua
+FrugalForge_Data_Forever.lua
 FrugalForgeScan.lua
 FrugalForgeActions.lua
 FrugalForgeUI.lua
