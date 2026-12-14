@@ -351,8 +351,41 @@ local requestLiveRefresh
 local generatePlan
 local optionsPanel = nil
 
+local function getPlayerFullName()
+  if type(UnitNameUnmodified) == "function" then
+    local ok, first, second = pcall(UnitNameUnmodified, "player")
+    if ok and type(first) == "string" and first ~= "" then
+      if type(second) == "string" and second ~= "" then
+        return first .. " " .. second
+      end
+      return first
+    end
+  end
+  if type(GetUnitName) == "function" then
+    local ok, full = pcall(GetUnitName, "player", true)
+    if ok and type(full) == "string" and full ~= "" then
+      return (full:gsub("%-[^%-]+$", ""))
+    end
+  end
+  if type(UnitName) == "function" then
+    local first, second = UnitName("player")
+    if type(first) == "string" and first ~= "" then
+      local realm = (type(GetRealmName) == "function" and GetRealmName()) or ""
+      if type(second) == "string" and second ~= "" and second ~= realm then
+        return first .. " " .. second
+      end
+      return first
+    end
+  end
+  return "Player"
+end
+
 local function getCharKey()
-  local name = (type(UnitName) == "function" and UnitName("player")) or "Player"
+  local guid = (type(UnitGUID) == "function" and UnitGUID("player")) or ""
+  if type(guid) == "string" and guid ~= "" then
+    return guid
+  end
+  local name = getPlayerFullName()
   local realm = (type(GetRealmName) == "function" and GetRealmName()) or ""
   return tostring(name) .. "-" .. tostring(realm)
 end
@@ -1818,7 +1851,7 @@ local function buildMaps()
     end
   end
   if type(GetItemCountCompat) == "function" then
-    local selfName = (type(UnitName) == "function" and UnitName("player")) or "Current"
+    local selfName = getPlayerFullName() or "Current"
     for itemId, totalQty in pairs(ownedMap) do
       if totalQty and totalQty > 0 then
         local liveSelf = GetItemCountCompat(itemId, true) or 0
@@ -5009,7 +5042,7 @@ eventFrame:SetScript("OnEvent", function(_, event, addon)
       })
     end
     updateUi()
-    print("|cff7dd3fcFrugalForge|r v1.4.1 loaded. Use /frugal to open.")
+    print("|cff7dd3fcFrugalForge|r v1.4.2 loaded. Use /frugal to open.")
   elseif event == "TRADE_SKILL_SHOW" or event == "TRADE_SKILL_UPDATE" or event == "TRADE_SKILL_LIST_UPDATE" or event == "TRADE_SKILL_DATA_SOURCE_CHANGED" then
     scanKnownTradeSkillRecipes()
     if C_Timer and C_Timer.After then

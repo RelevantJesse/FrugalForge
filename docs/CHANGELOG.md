@@ -1,3 +1,7 @@
+## 1.4.2 - 2026-12-14
+
+- Fixed WoW Forever multi-character surname collisions: `knownRecipes` is now keyed by `UnitGUID("player")` so alts sharing a first name never merge recipes, and live bag/owned-mat labels use the full character surname (eliminating duplicate character entries alongside Syndicator and fixing `"Current character only"` filtering).
+
 ## 1.4.1 - 2026-12-13
 
 - Added dedicated **WoW Forever (`1.60.1`) static recipe & producer libraries** (`FrugalForge_Data_Forever.lua` and `FrugalForge_Data_Producers_Forever.lua`, 2,036 recipes + 111 smelting/intermediate producers across all 8 crafting professions) generated from `wowf` `1.60.1.71346` DB2 tables so Forever's custom skill thresholds, reagents, and new recipes work accurately out of the box.

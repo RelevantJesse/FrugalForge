@@ -255,7 +255,7 @@ local function ReadAddonVersion()
   if GetAddOnMetadata then
     return GetAddOnMetadata(name, "Version") or GetAddOnMetadata("FrugalForge", "Version")
   end
-  return "1.4.1"
+  return "1.4.2"
 end
 
 -- Profession Picker Popover

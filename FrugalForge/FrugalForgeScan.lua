@@ -1016,7 +1016,28 @@ local function BuildOwnedCountsByCharacterFromLiveBags(wantedSet)
     end
   end
 
-  local name = UnitName("player") or "Player"
+  local name
+  if type(UnitNameUnmodified) == "function" then
+    local ok, first, second = pcall(UnitNameUnmodified, "player")
+    if ok and type(first) == "string" and first ~= "" then
+      name = (type(second) == "string" and second ~= "") and (first .. " " .. second) or first
+    end
+  end
+  if not name and type(GetUnitName) == "function" then
+    local ok, full = pcall(GetUnitName, "player", true)
+    if ok and type(full) == "string" and full ~= "" then
+      name = (full:gsub("%-[^%-]+$", ""))
+    end
+  end
+  if not name then
+    local first, second = UnitName("player")
+    local realm = (type(GetRealmName) == "function" and GetRealmName()) or ""
+    if type(first) == "string" and first ~= "" then
+      name = (type(second) == "string" and second ~= "" and second ~= realm) and (first .. " " .. second) or first
+    else
+      name = "Player"
+    end
+  end
   local byCharacter = {}
   if next(counts) ~= nil then
     byCharacter[name] = counts
